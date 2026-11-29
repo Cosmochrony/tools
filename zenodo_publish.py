@@ -327,7 +327,9 @@ def resolve_inputs(tex: str, base_dir: Path) -> str:
         if p.exists():
             return resolve_inputs(p.read_text(encoding="utf-8"), p.parent)
         return ""
-    return re.sub(r"\\input\{([^}]+)\}", _replace, tex)
+    tex = re.sub(r"\\input\{([^}]+)\}", _replace, tex)
+    # Claim annotations (tools/claims) typeset nothing; drop them so their fields never reach a Zenodo description.
+    return re.sub(r"\\claim(?:node|retired)\{[^{}]*\}\{[^{}]*\}%?", "", tex)
 
 
 def extract_macros(tex: str) -> dict[str, str]:

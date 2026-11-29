@@ -1,0 +1,573 @@
+"""Statement-level dependency registry for the Cosmochrony corpus (pilot).
+
+The papers carry the contracts; this tool only gathers them.
+Annotations sit next to the statements they describe:
+
+  LaTeX     \\claimnode{<id>}{key=value; key=value; ...}%     (the macro expands to nothing)
+            \\claimretired{<old-id>}{by=<new-id>; reason=...}%
+  Markdown  <!-- claimnode <id> | key=value; ... -->
+  HTML      <!-- claimnode <id> | key=value; ... -->
+
+Sources that are not annotated yet are anchored by reference from a stub file (path + regex),
+so that their text is still fingerprinted without editing their repository.
+
+Keys:
+  kind       result | postulate | hypothesis | closure | posit | matching | identification | definition
+             | convention | interpretation | summary | open | translation
+  asserts    derived | conditional | postulated | supplied | posited | matched | interpretive | open | withdrawn
+  statement  one-line paraphrase of the contract (part of the fingerprint)
+  domain     validity domain (part of the fingerprint)
+  sentences  number of sentences covered by the anchor (default: the whole paragraph)
+  uses, assumes, identifies, normalises, summarises, translates
+             comma-separated target ids, each optionally followed by [imported object or condition]
+  omits      hypotheses a summary deliberately does not name: id[reason] or *[reason]
+
+What the tool computes is traceability, not proof: the declared hypotheses a statement depends on, the consumers of
+a statement, and the links whose two ends changed since a person last validated them. It does not check that an
+implication is correct, that every hypothesis was declared, or that an identification is justified.
+"""
+
+import argparse
+import datetime
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import sys
+
+EDGE_TYPES = ("uses", "assumes", "identifies", "normalises", "summarises", "translates")
+# Edge types through which hypotheses are inherited (translation inherits from its original as well).
+CLOSURE_EDGES = EDGE_TYPES
+HYPOTHESIS_KINDS = {"postulate", "hypothesis", "closure", "posit", "matching", "identification", "open"}
+# Ceiling order used by the overclaim check. Inputs (postulated, supplied, posited, matched) rank with
+# conditional results: restating an input as conditional is not an overclaim, restating it as derived is.
+STRENGTH = {"derived": 4, "conditional": 3, "postulated": 3, "supplied": 3, "posited": 3, "matched": 3,
+            "interpretive": 1, "open": 0, "withdrawn": -1}
+FP_KEYS = ("kind", "asserts", "statement", "domain")
+
+TEX_RE = re.compile(r"\\claimnode\{([^{}]+)\}\{")
+TEX_RETIRED_RE = re.compile(r"\\claimretired\{([^{}]+)\}\{")
+COMMENT_RE = re.compile(r"<!--\s*claim(node|retired)\s+([^\s|]+)\s*\|(.*?)-->", re.S)
+
+
+def read_braced(text, start):
+    """Return (content, end) for the brace group whose opening brace is just before `start`."""
+    depth, i = 1, start
+    while i < len(text) and depth:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[start:i - 1], i
+
+
+def split_top(s, sep):
+    """Split on `sep` outside square brackets."""
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return [x.strip() for x in out if x.strip()]
+
+
+KEYS = ("kind", "asserts", "statement", "domain", "sentences", "omits") + EDGE_TYPES
+FIELD_SEP = re.compile(r";\s*(?=(?:%s)\s*=)" % "|".join(KEYS))
+
+
+def parse_fields(body):
+    """Fields are separated by ';' followed by a known key, so values may themselves contain ';'."""
+    fields = {}
+    for item in [x.strip() for x in FIELD_SEP.split(body.strip().rstrip(";")) if x.strip()]:
+        if "=" not in item:
+            raise ValueError("annotation field without '=': %r" % item)
+        k, v = item.split("=", 1)
+        fields.setdefault(k.strip(), []).append(re.sub(r"\s+", " ", v).strip())
+    return fields
+
+
+def parse_targets(values):
+    out = []
+    for v in values:
+        for item in split_top(v, ","):
+            m = re.match(r"^([^\[\]]+?)\s*(?:\[(.*)\])?$", item, re.S)
+            if not m:
+                raise ValueError("bad target: %r" % item)
+            out.append((m.group(1).strip(), (m.group(2) or "").strip()))
+    return out
+
+
+def normalise_text(s, ftype):
+    if ftype == "tex":
+        s = re.sub(r"(?<!\\)%.*", "", s)
+        s = re.sub(r"\\claim(node|retired)\{[^{}]*\}\{[^{}]*\}", "", s)
+    else:
+        s = COMMENT_RE.sub("", s)
+        s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+        if ftype == "html":
+            s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+SENT_END = re.compile(r"[.!?](\}|\)|\$|'')*\s*$")
+
+
+def span_lines(lines, idx, ftype, sentences, end=None, tail=""):
+    """Lines covered by an anchor that starts on line `idx` and ends on line `end`."""
+    end = idx if end is None else end
+    if ftype == "tex":
+        # The anchor may be inside a paragraph: by default take the whole paragraph around it.
+        if sentences is None:
+            a = idx
+            while a > 0 and lines[a - 1].strip():
+                a -= 1
+            b = idx
+            while b + 1 < len(lines) and lines[b + 1].strip():
+                b += 1
+            return lines[a:b + 1]
+        out, n, j = [], 0, end + 1
+        while j < len(lines) and n < sentences:
+            if not lines[j].strip():
+                break
+            out.append(lines[j])
+            if SENT_END.search(re.sub(r"(?<!\\)%.*", "", lines[j]).rstrip()):
+                n += 1
+            j += 1
+        return out
+    # Markdown / HTML: the block that follows the comment, starting with what follows it on its last line.
+    out, j = ([tail] if tail.strip() else []), end + 1
+    first = not tail.strip()
+    while j < len(lines):
+        ln = lines[j]
+        if not first and (not ln.strip() or re.match(r"^\s*([-*] |#)", ln) or "claimnode" in ln):
+            break
+        out.append(ln)
+        if ftype == "html" and re.search(r"</(p|li|div)>", ln):
+            break
+        first = False
+        j += 1
+    return out
+
+
+def fingerprint(node):
+    payload = {
+        "text": node["text"],
+        "fields": {k: node.get(k, "") for k in FP_KEYS},
+        "edges": sorted([e["type"], e["target"], e["object"]] for e in node["edges"]),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def make_node(nid, fields, text, location, origin):
+    def one(k):
+        v = fields.get(k)
+        return v[0] if v else ""
+    node = {"id": nid, "kind": one("kind"), "asserts": one("asserts"), "statement": one("statement"),
+            "domain": one("domain"), "location": location, "origin": origin, "text": text, "edges": [],
+            "omits": parse_targets(fields.get("omits", []))}
+    for et in EDGE_TYPES:
+        for tgt, obj in parse_targets(fields.get(et, [])):
+            node["edges"].append({"type": et, "target": tgt, "object": obj})
+    node["fp"] = fingerprint(node)
+    return node
+
+
+def scan_file(path, rel, ftype, nodes, retired, problems):
+    with open(path, encoding="utf-8") as fh:
+        content = fh.read()
+    lines = content.split("\n")
+    line_of = lambda pos: content.count("\n", 0, pos)
+    found = []
+    if ftype == "tex":
+        for rx, what in ((TEX_RE, "node"), (TEX_RETIRED_RE, "retired")):
+            for m in rx.finditer(content):
+                body, stop = read_braced(content, m.end())
+                found.append((what, m.group(1).strip(), body, line_of(m.start()), line_of(stop)))
+    else:
+        for m in COMMENT_RE.finditer(content):
+            found.append(("node" if m.group(1) == "node" else "retired", m.group(2).strip(), m.group(3),
+                          line_of(m.start()), line_of(m.end()), content[m.end():].split("\n", 1)[0]))
+    for item in found:
+        what, nid, body, ln, ln_end = item[:5]
+        tail = item[5] if len(item) > 5 else ""
+        try:
+            fields = parse_fields(body)
+        except ValueError as exc:
+            problems.append(("ERROR", "parse", nid, "%s:%d %s" % (rel, ln + 1, exc)))
+            continue
+        loc = "%s:%d" % (rel, ln + 1)
+        if what == "retired":
+            retired[nid] = {"by": (fields.get("by") or [""])[0], "reason": (fields.get("reason") or [""])[0],
+                            "location": loc}
+            continue
+        sentences = int(fields["sentences"][0]) if "sentences" in fields else None
+        text = normalise_text("\n".join(span_lines(lines, ln, ftype, sentences, ln_end, tail)), ftype)
+        if nid in nodes:
+            problems.append(("ERROR", "duplicate-id", nid, "%s and %s" % (nodes[nid]["location"], loc)))
+            continue
+        nodes[nid] = make_node(nid, fields, text, loc, "annotation")
+
+
+def load_stubs(cfg, root, nodes, problems):
+    path = cfg.get("stubs")
+    if not path:
+        return
+    with open(path, encoding="utf-8") as fh:
+        stubs = json.load(fh)
+    for st in stubs:
+        src = os.path.join(root, st["source"])
+        try:
+            with open(src, encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+        except OSError as exc:
+            problems.append(("ERROR", "stub-source", st["id"], str(exc)))
+            continue
+        hits = [i for i, ln in enumerate(lines) if re.search(st["anchor"], ln)]
+        if len(hits) != 1:
+            problems.append(("ERROR", "stub-anchor", st["id"],
+                             "anchor matched %d lines in %s (needs exactly 1)" % (len(hits), st["source"])))
+            continue
+        i = hits[0]
+        n = st.get("sentences", 1)
+        # The anchor line itself starts the span.
+        chunk = span_lines(lines, i, "tex", n, i - 1)
+        text = normalise_text("\n".join(chunk), "tex")
+        fields = {k: [v] for k, v in st.items() if k in FP_KEYS}
+        for et in EDGE_TYPES + ("omits",):
+            if et in st:
+                fields[et] = [st[et]]
+        nodes[st["id"]] = make_node(st["id"], fields, text, "%s:%d" % (st["source"], i + 1), "stub")
+
+
+def build(cfg, root):
+    nodes, retired, problems = {}, {}, []
+    files = []
+    for src in cfg["sources"]:
+        for path in sorted(glob.glob(os.path.join(root, src["glob"]), recursive=True)):
+            rel = os.path.relpath(path, root)
+            if any(fnmatch.fnmatch(rel, ex) for ex in src.get("exclude", [])):
+                continue
+            files.append(rel)
+            scan_file(path, rel, src["type"], nodes, retired, problems)
+    load_stubs(cfg, root, nodes, problems)
+    return nodes, retired, problems, files
+
+
+def hypothesis_closure(nodes, nid, seen=None):
+    """Declared hypotheses reachable from `nid` (traceability, not proof)."""
+    seen = set() if seen is None else seen
+    out = set()
+    for e in nodes[nid]["edges"]:
+        t = e["target"]
+        if t not in nodes or (nid, t) in seen:
+            continue
+        seen.add((nid, t))
+        if nodes[t]["kind"] in HYPOTHESIS_KINDS:
+            out.add(t)
+        out |= hypothesis_closure(nodes, t, seen)
+    return out
+
+
+def identity_closure(nodes, ids):
+    """Close a set of ids under 'identifies' links, in both directions."""
+    ids, grew = set(ids), True
+    while grew:
+        grew = False
+        for a, m in nodes.items():
+            for e in m["edges"]:
+                pair = {a, e["target"]}
+                if e["type"] == "identifies" and pair & ids and not pair <= ids:
+                    ids |= pair
+                    grew = True
+    return ids
+
+
+def find_cycles(nodes):
+    color, cycles = {}, []
+
+    def visit(n, stack):
+        color[n] = 1
+        for e in nodes[n]["edges"]:
+            t = e["target"]
+            if t not in nodes:
+                continue
+            if color.get(t) == 1:
+                cycles.append(stack[stack.index(t):] + [t])
+            elif not color.get(t):
+                visit(t, stack + [t])
+        color[n] = 2
+
+    for n in nodes:
+        if not color.get(n):
+            visit(n, [n])
+    return cycles
+
+
+def check(nodes, retired, problems):
+    for nid, n in nodes.items():
+        for e in n["edges"]:
+            t = e["target"]
+            if t in retired:
+                problems.append(("ERROR", "retired-target", nid,
+                                 "%s %s, retired (%s); replaced by %s" % (e["type"], t, retired[t]["reason"],
+                                                                         retired[t]["by"] or "nothing")))
+            elif t not in nodes:
+                problems.append(("ERROR", "dangling", nid, "%s %s: unknown id" % (e["type"], t)))
+            elif nodes[t]["asserts"] == "withdrawn" and n["asserts"] != "withdrawn":
+                problems.append(("ERROR", "withdrawn-target", nid, "%s %s, which is withdrawn" % (e["type"], t)))
+        if n["kind"] not in ("result", "postulate", "hypothesis", "closure", "posit", "matching", "identification",
+                             "definition", "convention", "interpretation", "summary", "open", "translation"):
+            problems.append(("ERROR", "kind", nid, "unknown kind %r" % n["kind"]))
+        if n["asserts"] not in STRENGTH:
+            problems.append(("ERROR", "asserts", nid, "unknown asserts %r" % n["asserts"]))
+    for cyc in find_cycles(nodes):
+        problems.append(("ERROR", "cycle", cyc[0], " -> ".join(cyc)))
+    closures = {nid: sorted(hypothesis_closure(nodes, nid)) for nid in nodes}
+    for nid, n in nodes.items():
+        hyp = closures[nid]
+        if n["asserts"] == "derived" and hyp:
+            problems.append(("ERROR", "overclaim", nid,
+                             "asserts 'derived' but depends on declared hypotheses: " + ", ".join(hyp)))
+        for e in n["edges"]:
+            t = nodes.get(e["target"])
+            # The per-link ceiling applies to restated results; naming an input or an open item is a disclosure,
+            # and a summary that asserts 'derived' over an input is caught by the closure test above.
+            if (e["type"] == "summarises" and t and t["kind"] not in HYPOTHESIS_KINDS
+                    and STRENGTH.get(n["asserts"], 0) > STRENGTH.get(t["asserts"], 0)):
+                problems.append(("ERROR", "overclaim", nid, "asserts %r, stronger than the %r of %s, which it "
+                                 "summarises" % (n["asserts"], t["asserts"], t["id"])))
+        if n["kind"] == "summary":
+            # Naming a statement also names what it is identified with (e.g. one closure in two coordinates).
+            named = identity_closure(nodes, {e["target"] for e in n["edges"]})
+            omitted = identity_closure(nodes, {t for t, _ in n["omits"]})
+            if "*" in omitted:
+                continue
+            silent = [h for h in hyp if h not in named and h not in omitted]
+            if silent:
+                problems.append(("WARN", "undisclosed", nid,
+                                 "inherits hypotheses it neither names nor omits explicitly: " + ", ".join(silent)))
+    return closures
+
+
+def edge_key(nid, e):
+    return "%s|%s|%s" % (nid, e["type"], e["target"])
+
+
+def impact(nodes, validations):
+    """Edge states against persistent validations, and transitive degrees of impact."""
+    states = {}
+    for nid, n in nodes.items():
+        for e in n["edges"]:
+            t = nodes.get(e["target"])
+            if not t:
+                continue
+            k = edge_key(nid, e)
+            v = validations.get(k)
+            if not v:
+                st = "unvalidated"
+            elif v["consumer_fp"] == n["fp"] and v["target_fp"] == t["fp"]:
+                st = "valid"
+            elif v["target_fp"] != t["fp"] and v["consumer_fp"] != n["fp"]:
+                st = "suspect: both ends changed"
+            elif v["target_fp"] != t["fp"]:
+                st = "suspect: source changed"
+            else:
+                st = "suspect: consumer changed"
+            states[k] = st
+    # Degree 1: consumers of a suspect or unvalidated edge. Degree k+1: consumers (through valid edges) of degree k.
+    consumers = {}
+    for nid, n in nodes.items():
+        for e in n["edges"]:
+            consumers.setdefault(e["target"], []).append(nid)
+    degree = {}
+    frontier = sorted({k.split("|")[0] for k, st in states.items() if st != "valid"})
+    for nid in frontier:
+        degree[nid] = 1
+    d = 1
+    while frontier:
+        nxt = []
+        for nid in frontier:
+            for c in consumers.get(nid, []):
+                if c not in degree:
+                    degree[c] = d + 1
+                    nxt.append(c)
+        frontier, d = nxt, d + 1
+    return states, degree
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return default
+
+
+def run(cfg_path, root_override=None, validations_override=None):
+    with open(cfg_path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    base = os.path.dirname(os.path.abspath(cfg_path))
+    for k in ("stubs", "validations", "out_dir"):
+        if cfg.get(k):
+            cfg[k] = os.path.join(base, cfg[k])
+    root = root_override or cfg["root"]
+    nodes, retired, problems, files = build(cfg, root)
+    closures = check(nodes, retired, problems)
+    validations = validations_override if validations_override is not None else load_json(cfg["validations"], {})
+    states, degree = impact(nodes, validations)
+    return {"cfg": cfg, "root": root, "nodes": nodes, "retired": retired, "problems": problems, "files": files,
+            "closures": closures, "states": states, "degree": degree, "validations": validations}
+
+
+def consumers_of(nodes, target):
+    return sorted({nid for nid, n in nodes.items() for e in n["edges"] if e["target"] == target})
+
+
+def write_outputs(res):
+    nodes, out = res["nodes"], res["cfg"]["out_dir"]
+    os.makedirs(out, exist_ok=True)
+    reg = {"generated": datetime.date.today().isoformat(), "root": res["root"],
+           "files_scanned": len(res["files"]),
+           "nodes": {nid: {k: v for k, v in n.items() if k != "text"} | {"hypotheses": res["closures"][nid],
+                                                                        "consumers": consumers_of(nodes, nid)}
+                     for nid, n in sorted(nodes.items())},
+           "retired": res["retired"], "edge_states": res["states"],
+           "problems": [list(p) for p in res["problems"]]}
+    with open(os.path.join(out, "registry.json"), "w", encoding="utf-8") as fh:
+        json.dump(reg, fh, indent=2, ensure_ascii=False)
+    with open(os.path.join(out, "REPORT.md"), "w", encoding="utf-8") as fh:
+        fh.write(report(res))
+
+
+def report(res):
+    nodes, problems, states, degree = res["nodes"], res["problems"], res["states"], res["degree"]
+    L = ["# Claim registry report (generated)", ""]
+    L.append("Generated %s from %d scanned files under `%s`. Do not edit: regenerate with `claims.py build`."
+             % (datetime.date.today().isoformat(), len(res["files"]), res["root"]))
+    L.append("")
+    L.append("This is traceability, not proof: the hypotheses listed are the declared ones, the consumers are the "
+             "annotated ones, and a valid link means a person confirmed it for those two versions.")
+    L.append("")
+    kinds, etypes = {}, {}
+    for n in nodes.values():
+        kinds[n["kind"]] = kinds.get(n["kind"], 0) + 1
+        for e in n["edges"]:
+            etypes[e["type"]] = etypes.get(e["type"], 0) + 1
+    L.append("## Inventory")
+    L.append("")
+    L.append("- Nodes: %d (%s)." % (len(nodes), ", ".join("%s %d" % kv for kv in sorted(kinds.items()))))
+    L.append("- Annotated in sources: %d; anchored by stub: %d."
+             % (sum(n["origin"] == "annotation" for n in nodes.values()),
+                sum(n["origin"] == "stub" for n in nodes.values())))
+    L.append("- Edges: %d (%s)." % (sum(etypes.values()), ", ".join("%s %d" % kv for kv in sorted(etypes.items()))))
+    L.append("- Retired ids: %d." % len(res["retired"]))
+    L.append("")
+    errs = [p for p in problems if p[0] == "ERROR"]
+    warns = [p for p in problems if p[0] == "WARN"]
+    L.append("## Checks: %d errors, %d warnings" % (len(errs), len(warns)))
+    L.append("")
+    for p in errs + warns:
+        L.append("- **%s** `%s` on `%s`: %s" % (p[0], p[1], p[2], p[3]))
+    if not problems:
+        L.append("None.")
+    L.append("")
+    counts = {}
+    for st in states.values():
+        counts[st] = counts.get(st, 0) + 1
+    L.append("## Links: %s" % ", ".join("%s %d" % kv for kv in sorted(counts.items())))
+    L.append("")
+    bad = sorted(k for k, st in states.items() if st != "valid")
+    for k in bad:
+        c, t, tg = k.split("|")
+        L.append("- `%s` %s `%s`: %s (%s)" % (c, t, tg, states[k], nodes[c]["location"]))
+    if not bad:
+        L.append("Every link is validated for the current versions of both ends.")
+    L.append("")
+    L.append("## Impact")
+    L.append("")
+    if degree:
+        for d in sorted(set(degree.values())):
+            ids = sorted(n for n, v in degree.items() if v == d)
+            label = "to revalidate (direct)" if d == 1 else "potentially affected, degree %d" % d
+            L.append("- %s, %d: %s" % (label, len(ids), ", ".join("`%s`" % i for i in ids)))
+    else:
+        L.append("Nothing to revalidate.")
+    L.append("")
+    L.append("## Statements")
+    L.append("")
+    L.append("| id | kind | asserts | location | declared hypotheses (closure) | consumers |")
+    L.append("|---|---|---|---|---|---|")
+    for nid, n in sorted(nodes.items()):
+        L.append("| `%s` | %s | %s | %s | %s | %d |" % (nid, n["kind"], n["asserts"], n["location"],
+                                                    ", ".join(res["closures"][nid]) or "none",
+                                                    len(consumers_of(nodes, nid))))
+    L.append("")
+    return "\n".join(L)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("build", help="extract, check, compute impact; write registry.json and REPORT.md")
+    b.add_argument("--config", required=True)
+    v = sub.add_parser("validate", help="record that a person confirmed links for the current versions")
+    v.add_argument("--config", required=True)
+    v.add_argument("--by", required=True)
+    v.add_argument("--note", default="")
+    g = v.add_mutually_exclusive_group(required=True)
+    g.add_argument("--edge", action="append", help="consumer|type|target")
+    g.add_argument("--all-current", action="store_true", help="every link in its current state (baseline)")
+    c = sub.add_parser("consumers", help="list the consumers of an id, transitively")
+    c.add_argument("--config", required=True)
+    c.add_argument("id")
+    args = ap.parse_args()
+    res = run(args.config)
+    nodes = res["nodes"]
+    if args.cmd == "build":
+        write_outputs(res)
+        errs = sum(p[0] == "ERROR" for p in res["problems"])
+        print("nodes %d, edges %d, errors %d, warnings %d, links not valid %d"
+              % (len(nodes), sum(len(n["edges"]) for n in nodes.values()), errs,
+                 sum(p[0] == "WARN" for p in res["problems"]),
+                 sum(st != "valid" for st in res["states"].values())))
+        sys.exit(1 if errs else 0)
+    if args.cmd == "validate":
+        vals = res["validations"]
+        keys = list(res["states"]) if args.all_current else args.edge
+        today = datetime.date.today().isoformat()
+        for k in keys:
+            c, t, tg = k.split("|")
+            if k not in res["states"]:
+                sys.exit("no such link: " + k)
+            vals[k] = {"consumer_fp": nodes[c]["fp"], "target_fp": nodes[tg]["fp"], "by": args.by,
+                       "date": today, "note": args.note}
+        with open(res["cfg"]["validations"], "w", encoding="utf-8") as fh:
+            json.dump(vals, fh, indent=2, ensure_ascii=False, sort_keys=True)
+        print("validated %d links" % len(keys))
+    if args.cmd == "consumers":
+        seen, frontier, d = {}, [args.id], 0
+        while frontier:
+            d += 1
+            nxt = []
+            for t in frontier:
+                for c in consumers_of(nodes, t):
+                    if c not in seen:
+                        seen[c] = d
+                        nxt.append(c)
+            frontier = nxt
+        for c, d in sorted(seen.items(), key=lambda kv: (kv[1], kv[0])):
+            print("%d  %-45s %s" % (d, c, nodes[c]["location"]))
+
+
+if __name__ == "__main__":
+    main()
