@@ -41,6 +41,17 @@ Conventions:
   - Validations carry a level: technical (checked by the implementing agent or a script), author (confirmed by
     the author), review (confirmed by an independent review, with its reference). Every action is appended to the
     validation log; a held link can only be released with --release-hold and a note.
+  - identifies is an identity between two premises of the same kind (one per node): it lets naming one name the
+    other. Any other use is an error and is ignored for disclosure, and a premise named only through an identity
+    is reported as a note, so an identity can never silently discharge a gap.
+  - The validation log is the source of truth: on every build validations.json is replayed from it, and any
+    record that the log does not produce (a hand-edited level, a removed hold) is an error. --review-ref must be an
+    existing file. A hold reason starts with a debt code ("D-xxx: ..."); a hold is released one link at a time,
+    with a stated reason.
+  - Stubs are pinned to a full commit sha that must exist in the repository (never a branch name).
+  - Known limits: the cites check is lexical (any \\ref, \\cite, "Section", "above" counts as a reference, even one
+    pointing elsewhere), and markup that does not change the normalised text (e.g. <del>) does not change a
+    fingerprint.
   - Concerns that are not dependencies (a tension between two statements, a reviewer's inference) are recorded in
     the contestations file, never as edges.
   - Stubs are pinned to a commit of their repository (fields repo, commit) and read from it, not from whatever
@@ -284,9 +295,15 @@ def load_stubs(cfg, root, nodes, problems, stub_mode="pinned"):
     for st in stubs:
         repo, commit = st.get("repo"), st.get("commit")
         worktree = os.path.join(root, st["source"])
+        if stub_mode == "pinned" or commit:
+            if not (repo and commit and re.fullmatch(r"[0-9a-f]{40}", commit)):
+                problems.append(("ERROR", "stub-pin-not-sha", st["id"], "pin %r is not a full commit sha" % commit))
+                continue
         if stub_mode == "pinned":
-            if not (repo and commit):
-                problems.append(("ERROR", "stub-unpinned", st["id"], "no repo/commit pin"))
+            ok = subprocess.run(["git", "-C", os.path.join(root, repo), "cat-file", "-e", commit + "^{commit}"],
+                                capture_output=True).returncode == 0
+            if not ok:
+                problems.append(("ERROR", "stub-pin-missing", st["id"], "commit %s not in %s" % (commit, repo)))
                 continue
             rel = os.path.relpath(st["source"], repo)
             try:
@@ -364,15 +381,22 @@ def limit_closure(nodes, nid):
     return {t for t in reachable(nodes, nid) if is_limit(nodes[t])}
 
 
+def valid_identity(nodes, a, e):
+    """An identity holds only between two premises of the same kind."""
+    t = nodes.get(e["target"])
+    return (e["type"] == "identifies" and t is not None and nodes[a]["kind"] in HYPOTHESIS_KINDS
+            and not is_limit(nodes[a]) and not is_limit(t) and t["kind"] == nodes[a]["kind"])
+
+
 def identity_closure(nodes, ids):
-    """Close a set of ids under 'identifies' links, in both directions."""
+    """Close a set of ids under valid 'identifies' links, in both directions."""
     ids, grew = set(ids), True
     while grew:
         grew = False
         for a, m in nodes.items():
             for e in m["edges"]:
                 pair = {a, e["target"]}
-                if e["type"] == "identifies" and pair & ids and not pair <= ids:
+                if valid_identity(nodes, a, e) and pair & ids and not pair <= ids:
                     ids |= pair
                     grew = True
     return ids
@@ -389,7 +413,8 @@ def disclosure_gaps(nodes, nid):
     The walk goes through everything (named premises included), so nothing is dropped; only the category varies.
     """
     n = nodes[nid]
-    named = identity_closure(nodes, {e["target"] for e in n["edges"] if e["type"] != "cites"})
+    direct = {e["target"] for e in n["edges"] if e["type"] != "cites"}
+    named = identity_closure(nodes, direct)
     reasons = {t: r for t, r in n["omits"]}
     blanket = reasons.get("*")
     omitted = identity_closure(nodes, {t for t in reasons if t != "*"})
@@ -417,6 +442,8 @@ def disclosure_gaps(nodes, nid):
                 out.append((t, "omitted-blanket", blanket))
             else:
                 out.append((t, "undisclosed-limit" if is_limit(m) else "undisclosed", ""))
+        elif premise and t not in direct and not behind and not via_cites:
+            out.append((t, "identity", "named only through an identity"))
         # Everything upstream of a premise is secondary to it (reported as upstream when it is not stated), and a
         # premise citing its own source is not a pointer of the statement under check.
         if premise:
@@ -427,7 +454,7 @@ def disclosure_gaps(nodes, nid):
                           cited or (e["target"] if ptr else None)))
     # One entry per target, the most severe category wins.
     rank = {"undisclosed": 0, "undisclosed-limit": 0, "delegated": 1, "omitted-blanket": 2, "omitted": 3,
-            "upstream": 4}
+            "identity": 4, "upstream": 5}
     best = {}
     for t, cat, det in out:
         if t not in best or rank[cat] < rank[best[t][0]]:
@@ -482,8 +509,19 @@ def check(nodes, retired, problems):
                                                                           n["text"]):
             problems.append(("ERROR", "cites-without-reference", nid,
                              "cites a statement but its text contains no reference (\\ref, \\cite, Section)"))
+        idents = [e for e in n["edges"] if e["type"] == "identifies"]
+        for e in idents:
+            if e["target"] in nodes and not valid_identity(nodes, nid, e):
+                problems.append(("ERROR", "identity-kind", nid, "identifies %s: an identity must join two premises "
+                                 "of the same kind (here %s and %s); it is ignored" % (
+                                     e["target"], n["kind"], nodes[e["target"]]["kind"])))
+        if len(idents) > 1:
+            problems.append(("ERROR", "identity-multiple", nid, "more than one identifies edge"))
         names = {e["target"] for e in n["edges"]}
         for t, r in n["omits"]:
+            if t != "*" and t not in nodes:
+                problems.append(("ERROR", "omits-unknown", nid, "omits %s: unknown id" % t))
+                continue
             if t == "*":
                 if not re.match(r"(release note|pointer)\b", r):
                     problems.append(("ERROR", "blanket-omit-reason", nid,
@@ -528,11 +566,12 @@ def check(nodes, retired, problems):
                                                   "omission",
                              "delegated": "requires, through a pointer, what its text does not state"}[cat]
                     problems.append(("WARN", cat, nid, label + ": " + ", ".join(items)))
-            for cat in ("omitted", "omitted-blanket", "upstream"):
+            for cat in ("omitted", "omitted-blanket", "identity", "upstream"):
                 items = ["%s%s" % (t, " [%s]" % d if d and cat != "upstream" else "") for t, c, d in gaps if c == cat]
                 if items:
                     problems.append(("NOTE", cat, nid, "%s: %s" % ({"omitted": "explicitly omitted",
                                                                     "omitted-blanket": "covered by omits=*",
+                                                                    "identity": "named only through an identity",
                                                                     "upstream": "behind a named or omitted premise"}
                                                                    [cat], ", ".join(items))))
     return closures, limits
@@ -587,6 +626,58 @@ def impact(nodes, validations):
     return states, degree
 
 
+FIELDS = ("consumer_fp", "target_fp", "level", "hold")
+
+
+def replay_log(path):
+    """Validation records as the append-only log produces them. Fingerprints set by a migration entry that did not
+    record them are unknown (None) until a later entry records them."""
+    state = {}
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            if not ln.strip():
+                continue
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                e = {}
+            k, act = e.get("link"), e.get("action")
+            if not k:
+                state.setdefault("<malformed log entries>", {"malformed": 0})["malformed"] += 1
+                continue
+            if act in ("validate", "hold", "release-hold", "import-level", "checkpoint"):
+                state[k] = {"consumer_fp": e.get("consumer_fp"), "target_fp": e.get("target_fp"),
+                            "level": e.get("level"), "hold": e.get("hold") or ""}
+            elif act == "migrate-fp":
+                rec = state.setdefault(k, {})
+                rec["consumer_fp"], rec["target_fp"] = e.get("consumer_fp"), e.get("target_fp")
+    return state
+
+
+def log_mismatches(validations, path):
+    """Records of validations.json that the log does not produce (hand edits), and the reverse."""
+    state = replay_log(path)
+    if state is None:
+        return None
+    bad = []
+    if "<malformed log entries>" in state:
+        bad.append(("<log>", "%d malformed entries" % state.pop("<malformed log entries>")["malformed"]))
+    for k in sorted(set(state) | set(validations)):
+        a, b = state.get(k), validations.get(k)
+        if a is None or b is None:
+            bad.append((k, "only in the %s" % ("log" if b is None else "validation file")))
+            continue
+        for f in FIELDS:
+            va, vb = a.get(f), b.get(f) or ("" if f == "hold" else None)
+            if va is None and f in ("consumer_fp", "target_fp"):
+                bad.append((k, "%s not recorded in the log" % f))
+            elif va != vb:
+                bad.append((k, "%s differs from the log" % f))
+    return bad
+
+
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -608,6 +699,13 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     validations = validations_override if validations_override is not None else load_json(cfg["validations"], {})
     states, degree = impact(nodes, validations)
     orphans = sorted(k for k in validations if k not in states)
+    if validations_override is None:
+        log_path = cfg.get("validation_log") or os.path.splitext(cfg["validations"])[0] + "-log.jsonl"
+        mism = log_mismatches(validations, log_path)
+        if mism is None and validations:
+            problems.append(("ERROR", "validation-log-missing", "validations", "validations exist without a log"))
+        for k, why in (mism or []):
+            problems.append(("ERROR", "validation-log-mismatch", k, why))
     levels = {k: validations[k].get("level", "unrecorded") for k, st in states.items() if st == "valid"}
     contests = load_json(cfg["contestations"], []) if cfg.get("contestations") else []
     for c in contests:
@@ -771,6 +869,10 @@ def main():
     g.add_argument("--all-current", action="store_true",
                    help="every link in its current state: only for a first baseline (refused once any validation "
                         "or log entry exists)")
+    cp = sub.add_parser("checkpoint-migrated", help="record in the log the fingerprints of migrated records that "
+                                                   "the log lacks, after checking them against the current contracts")
+    cp.add_argument("--config", required=True)
+    cp.add_argument("--by", required=True)
     mg = sub.add_parser("migrate-fp", help="move validations to the current fingerprint scheme where the recorded "
                                           "fingerprints prove the contract content unchanged")
     mg.add_argument("--config", required=True)
@@ -796,6 +898,28 @@ def main():
                  sum(p[0] == "WARN" for p in res["problems"]), sum(p[0] == "NOTE" for p in res["problems"]),
                  sum(st != "valid" for st in res["states"].values())))
         sys.exit(1 if errs else 0)
+    if args.cmd == "checkpoint-migrated":
+        log_path = res["cfg"].get("validation_log") or os.path.splitext(res["cfg"]["validations"])[0] + "-log.jsonl"
+        state = replay_log(log_path) or {}
+        vals, stamp, done = res["validations"], datetime.datetime.now().isoformat(timespec="seconds"), []
+        for k, rec in sorted(state.items()):
+            if rec.get("consumer_fp") is not None:
+                continue
+            v = vals.get(k)
+            c, t, tg = k.split("|")
+            if not v or c not in nodes or tg not in nodes or v["consumer_fp"] != nodes[c]["fp"] \
+                    or v["target_fp"] != nodes[tg]["fp"] or v.get("level") != rec.get("level") \
+                    or (v.get("hold") or "") != (rec.get("hold") or ""):
+                sys.exit("refused: %s cannot be checked against the current contracts" % k)
+            done.append({"time": stamp, "action": "checkpoint", "link": k, "by": args.by, "level": v["level"],
+                         "hold": v.get("hold", ""), "consumer_fp": v["consumer_fp"], "target_fp": v["target_fp"],
+                         "note": "fingerprints of a scheme migration that the log did not record; checked equal to "
+                                 "the current contracts of both ends"})
+        with open(log_path, "a", encoding="utf-8") as fh:
+            for e in done:
+                fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+        print("checkpointed %d records" % len(done))
+        sys.exit(0)
     if args.cmd in ("validate", "migrate-fp"):
         vals = res["validations"]
         log_path = res["cfg"].get("validation_log") or os.path.splitext(res["cfg"]["validations"])[0] + "-log.jsonl"
@@ -813,6 +937,7 @@ def main():
                     rec["consumer_fp"], rec["target_fp"] = nodes[c]["fp"], nodes[tg]["fp"]
                     rec["fp_scheme"] = 2
                     entries.append({"time": stamp, "action": "migrate-fp", "link": k, "by": args.by,
+                                    "consumer_fp": rec["consumer_fp"], "target_fp": rec["target_fp"],
                                     "note": "fingerprint scheme 2; recorded scheme-1 fingerprints equal the current "
                                             "contract, so its content is unchanged"})
                     moved += 1
@@ -823,8 +948,15 @@ def main():
                                                                         and os.path.getsize(log_path)):
                     sys.exit("refused: a validation file or log already exists; validate links one by one with "
                              "--edge")
-            if args.level == "review" and not args.review_ref:
-                sys.exit("refused: level review needs --review-ref")
+            if args.level == "review":
+                ref = args.review_ref
+                base_dir = os.path.dirname(res["cfg"]["validations"])
+                if not ref or not (os.path.isfile(ref) or os.path.isfile(os.path.join(base_dir, ref))):
+                    sys.exit("refused: level review needs --review-ref naming an existing review file")
+            if args.hold and not re.match(r"D-[A-Za-z0-9-]+: .{20,}", args.hold):
+                sys.exit("refused: a hold reason starts with a debt code and states the gap ('D-xxx: ...')")
+            if args.release_hold and (len(args.release_hold.strip()) < 30 or len(args.edge or []) != 1):
+                sys.exit("refused: a hold is released one link at a time, with a reason of at least 30 characters")
             keys = list(res["states"]) if args.all_current else args.edge
             today = datetime.date.today().isoformat()
             for k in keys:
