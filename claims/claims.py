@@ -13,8 +13,9 @@ so that their text is still fingerprinted without editing their repository.
 
 Keys:
   kind       result | postulate | hypothesis | closure | posit | matching | identification | definition
-             | convention | interpretation | summary | open | translation
-  asserts    derived | conditional | postulated | supplied | posited | matched | interpretive | open | withdrawn
+             | convention | interpretation | summary | open | translation | attribution
+  asserts    derived | conditional | postulated | supplied | posited | matched | interpretive | attributed | open
+             | withdrawn
   statement  one-line paraphrase of the contract (part of the fingerprint)
   domain     validity domain (part of the fingerprint)
   sentences  number of sentences covered by the anchor (default: the whole paragraph)
@@ -32,6 +33,14 @@ Conventions:
     are reported there, not repeated at every pointer.
   - For a summary, the edges record what its text states. What it requires but does not state is computed (the
     closure minus what it names) and reported as "required but not stated"; it is not added as an edge.
+  - An omission is part of the contract: omits (targets and reasons) is fingerprinted, so changing it makes the
+    node's links suspect. No omission is silent: an omitted premise is still reported (as a note, with its reason),
+    omits=* only lists its gaps as covered by the blanket, and omitting a result or something the node names is an
+    error. Gaps behind a premise the node names are reported as "upstream" notes.
+  - A gap reached through cites stays a warning ("delegated"): turning a link into a pointer does not resolve it.
+  - Validations carry a level: technical (checked by the implementing agent or a script), author (confirmed by
+    the author), review (confirmed by an independent review, with its reference). Every action is appended to the
+    validation log; a held link can only be released with --release-hold and a note.
   - Concerns that are not dependencies (a tension between two statements, a reviewer's inference) are recorded in
     the contestations file, never as edges.
   - Stubs are pinned to a commit of their repository (fields repo, commit) and read from it, not from whatever
@@ -62,7 +71,15 @@ LIMIT_KINDS = {"open"}
 # Ceiling order used by the overclaim check. Inputs (postulated, supplied, posited, matched) rank with
 # conditional results: restating an input as conditional is not an overclaim, restating it as derived is.
 STRENGTH = {"derived": 4, "conditional": 3, "postulated": 3, "supplied": 3, "posited": 3, "matched": 3,
-            "interpretive": 1, "open": 0, "withdrawn": -1}
+            "interpretive": 1, "attributed": 1, "open": 0, "withdrawn": -1}
+KINDS = {"result", "postulate", "hypothesis", "closure", "posit", "matching", "identification", "definition",
+         "convention", "interpretation", "summary", "open", "translation", "attribution"}
+LEVELS = ("technical", "author", "review")
+
+
+def is_limit(node):
+    """An open item, whatever its kind: never a premise."""
+    return node["kind"] in LIMIT_KINDS or node["asserts"] == "open"
 FP_KEYS = ("kind", "asserts", "statement", "domain")
 
 TEX_RE = re.compile(r"\\claimnode\{([^{}]+)\}\{")
@@ -134,6 +151,8 @@ def normalise_text(s, ftype):
         s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
         if ftype == "html":
             s = re.sub(r"<[^>]+>", " ", s)
+        if ftype == "md":
+            s = re.sub(r"^\s*[-*]\s+", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -162,6 +181,12 @@ def span_lines(lines, idx, ftype, sentences, end=None, tail=""):
                 n += 1
             j += 1
         return out
+    # Markdown: a comment indented inside a list item, after its text, covers that item.
+    if ftype == "md" and idx > 0 and lines[idx][:1] in (" ", "\t") and lines[idx - 1].strip():
+        a = idx - 1
+        while a > 0 and not re.match(r"^\s*[-*] ", lines[a]) and lines[a - 1].strip():
+            a -= 1
+        return lines[a:idx]
     # Markdown / HTML: the block that follows the comment, starting with what follows it on its last line.
     out, j = ([tail] if tail.strip() else []), end + 1
     first = not tail.strip()
@@ -177,12 +202,16 @@ def span_lines(lines, idx, ftype, sentences, end=None, tail=""):
     return out
 
 
-def fingerprint(node):
+def fingerprint(node, scheme=2):
     payload = {
         "text": node["text"],
         "fields": {k: node.get(k, "") for k in FP_KEYS},
         "edges": sorted([e["type"], e["target"], e["object"]] for e in node["edges"]),
     }
+    # Scheme 2: the omissions and their reasons are part of the contract (added only when present, so nodes
+    # without omissions keep their scheme-1 fingerprint).
+    if scheme >= 2 and node.get("omits"):
+        payload["omits"] = sorted([t, r] for t, r in node["omits"])
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -197,6 +226,7 @@ def make_node(nid, fields, text, location, origin):
         for tgt, obj in parse_targets(fields.get(et, [])):
             node["edges"].append({"type": et, "target": tgt, "object": obj})
     node["fp"] = fingerprint(node)
+    node["fp_v1"] = fingerprint(node, 1)
     return node
 
 
@@ -287,7 +317,8 @@ def load_stubs(cfg, root, nodes, problems, stub_mode="pinned"):
                                      "the checked-out %s differs from the pin %s on this span" % (st["source"],
                                                                                                 commit[:7])))
             except OSError:
-                pass
+                problems.append(("WARN", "stub-worktree-missing", st["id"],
+                                 "the checked-out %s is missing; the pin %s is read" % (st["source"], commit[:7])))
         fields = {k: [v] for k, v in st.items() if k in FP_KEYS}
         for et in EDGE_TYPES + ("omits",):
             if et in st:
@@ -325,12 +356,12 @@ def reachable(nodes, nid):
 
 def hypothesis_closure(nodes, nid):
     """Declared premises reachable from `nid` (traceability, not proof)."""
-    return {t for t in reachable(nodes, nid) if nodes[t]["kind"] in HYPOTHESIS_KINDS}
+    return {t for t in reachable(nodes, nid) if nodes[t]["kind"] in HYPOTHESIS_KINDS and not is_limit(nodes[t])}
 
 
 def limit_closure(nodes, nid):
     """Declared limits (open items) reachable from `nid`; they are not premises."""
-    return {t for t in reachable(nodes, nid) if nodes[t]["kind"] in LIMIT_KINDS}
+    return {t for t in reachable(nodes, nid) if is_limit(nodes[t])}
 
 
 def identity_closure(nodes, ids):
@@ -347,42 +378,61 @@ def identity_closure(nodes, ids):
     return ids
 
 
-def stated_by(nodes, nid, seen=None):
-    """What a statement's text names, including what it delegates through 'cites' (identity-closed)."""
-    seen = set() if seen is None else seen
-    seen.add(nid)
-    named = {e["target"] for e in nodes[nid]["edges"]}
-    for e in nodes[nid]["edges"]:
-        if e["type"] == "cites" and e["target"] in nodes and e["target"] not in seen:
-            named |= stated_by(nodes, e["target"], seen)
-    return identity_closure(nodes, named)
-
-
 def disclosure_gaps(nodes, nid):
-    """Premises and limits a summary requires but neither states nor explicitly omits.
+    """Every premise or limit a summary (or interpretation) requires, with how its text accounts for it.
 
-    The walk continues through restated results (their premises must be disclosed), and stops at a premise or limit
-    the summary names, at an omitted statement (the omission covers its branch), and at a cited statement (its own
-    gaps are reported there)."""
-    named = stated_by(nodes, nid)
-    omitted = identity_closure(nodes, {t for t, _ in nodes[nid]["omits"]})
-    gaps_h, gaps_l, seen = set(), set(), set()
-    stack = [(e["target"], e["type"]) for e in nodes[nid]["edges"]]
+    Returns a list of (target, category, detail). Categories:
+      undisclosed, undisclosed-limit  required, not stated, not omitted (warning)
+      delegated                       reached through cites: the pointer does not state it (warning)
+      omitted, omitted-blanket        explicitly omitted, with the reason / covered by omits=* (note)
+      upstream                        behind a premise the node names or omits (note)
+    The walk goes through everything (named premises included), so nothing is dropped; only the category varies.
+    """
+    n = nodes[nid]
+    named = identity_closure(nodes, {e["target"] for e in n["edges"] if e["type"] != "cites"})
+    reasons = {t: r for t, r in n["omits"]}
+    blanket = reasons.get("*")
+    omitted = identity_closure(nodes, {t for t in reasons if t != "*"})
+    out, seen = [], set()
+    stack = [(e["target"], e["type"] == "cites", False, e["target"] if e["type"] == "cites" else None)
+             for e in n["edges"]]
     while stack:
-        t, et = stack.pop()
-        if t not in nodes or t in seen:
+        t, via_cites, behind, cited = stack.pop()
+        if t not in nodes or (t, via_cites, behind) in seen:
             continue
-        seen.add(t)
-        k = nodes[t]["kind"]
-        if t in omitted or et == "cites":
-            continue
-        if k in HYPOTHESIS_KINDS | LIMIT_KINDS:
-            if t not in named:
-                (gaps_l if k in LIMIT_KINDS else gaps_h).add(t)
+        seen.add((t, via_cites, behind))
+        m = nodes[t]
+        premise = m["kind"] in HYPOTHESIS_KINDS or is_limit(m)
+        child_behind = behind
+        if premise and t not in named:
+            if t in omitted:
+                out.append((t, "omitted", reasons.get(t) or next((r for x, r in n["omits"]
+                                                                  if t in identity_closure(nodes, {x})), "")))
+                child_behind = True
+            elif behind:
+                out.append((t, "upstream", "behind a premise the text names or omits"))
+            elif via_cites:
+                out.append((t, "delegated", "through cites of %s" % cited))
+            elif blanket is not None:
+                out.append((t, "omitted-blanket", blanket))
             else:
-                continue
-        stack.extend((e["target"], e["type"]) for e in nodes[t]["edges"])
-    return gaps_h, gaps_l
+                out.append((t, "undisclosed-limit" if is_limit(m) else "undisclosed", ""))
+        # Everything upstream of a premise is secondary to it (reported as upstream when it is not stated), and a
+        # premise citing its own source is not a pointer of the statement under check.
+        if premise:
+            child_behind = True
+        for e in m["edges"]:
+            ptr = e["type"] == "cites" and not premise
+            stack.append((e["target"], via_cites or ptr, child_behind,
+                          cited or (e["target"] if ptr else None)))
+    # One entry per target, the most severe category wins.
+    rank = {"undisclosed": 0, "undisclosed-limit": 0, "delegated": 1, "omitted-blanket": 2, "omitted": 3,
+            "upstream": 4}
+    best = {}
+    for t, cat, det in out:
+        if t not in best or rank[cat] < rank[best[t][0]]:
+            best[t] = (cat, det)
+    return sorted((t, c, d) for t, (c, d) in best.items())
 
 
 def find_cycles(nodes):
@@ -418,13 +468,37 @@ def check(nodes, retired, problems):
                 problems.append(("ERROR", "dangling", nid, "%s %s: unknown id" % (e["type"], t)))
             elif nodes[t]["asserts"] == "withdrawn" and n["asserts"] != "withdrawn":
                 problems.append(("ERROR", "withdrawn-target", nid, "%s %s, which is withdrawn" % (e["type"], t)))
-            elif nodes[t]["kind"] in LIMIT_KINDS and e["type"] in PREMISE_EDGES:
+            elif is_limit(nodes[t]) and e["type"] in PREMISE_EDGES:
                 problems.append(("ERROR", "open-as-premise", nid,
                                  "%s %s, an open item: a limit cannot be used as a premise (state it with "
                                  "summarises or bound the domain with limited_by)" % (e["type"], t)))
-        if n["kind"] not in ("result", "postulate", "hypothesis", "closure", "posit", "matching", "identification",
-                             "definition", "convention", "interpretation", "summary", "open", "translation"):
+        if n["kind"] not in KINDS:
             problems.append(("ERROR", "kind", nid, "unknown kind %r" % n["kind"]))
+        if n["kind"] == "hypothesis" and n["asserts"] != "supplied":
+            problems.append(("ERROR", "hypothesis-status", nid, "a hypothesis is a supplied premise (asserts=supplied); "
+                             "an item that is not established is kind=open"))
+        if any(e["type"] == "cites" for e in n["edges"]) and not re.search(r"\\ref\{|\\cite\{|Section|Appendix|"
+                                                                          r"(those|these) conditions|above",
+                                                                          n["text"]):
+            problems.append(("ERROR", "cites-without-reference", nid,
+                             "cites a statement but its text contains no reference (\\ref, \\cite, Section)"))
+        names = {e["target"] for e in n["edges"]}
+        for t, r in n["omits"]:
+            if t == "*":
+                if not re.match(r"(release note|pointer)\b", r):
+                    problems.append(("ERROR", "blanket-omit-reason", nid,
+                                     "omits=* is accepted only for a release note or a pointer, not %r" % r))
+                elif r.startswith("pointer") and any(e["type"] != "cites" for e in n["edges"]):
+                    problems.append(("ERROR", "blanket-omit-reason", nid,
+                                     "omits=*[pointer] on a node that does more than cite"))
+            elif t in names:
+                problems.append(("ERROR", "omits-invalid", nid, "omits %s, which its own text names" % t))
+            elif t in nodes and not (nodes[t]["kind"] in HYPOTHESIS_KINDS or is_limit(nodes[t])):
+                problems.append(("ERROR", "omits-invalid", nid,
+                                 "omits %s, a %s: only premises or limits can be omitted, never a restated result"
+                                 % (t, nodes[t]["kind"])))
+            elif not r:
+                problems.append(("ERROR", "omits-invalid", nid, "omits %s without a reason" % t))
         if n["asserts"] not in STRENGTH:
             problems.append(("ERROR", "asserts", nid, "unknown asserts %r" % n["asserts"]))
     for cyc in find_cycles(nodes):
@@ -444,20 +518,23 @@ def check(nodes, retired, problems):
                     and STRENGTH.get(n["asserts"], 0) > STRENGTH.get(t["asserts"], 0)):
                 problems.append(("ERROR", "overclaim", nid, "asserts %r, stronger than the %r of %s, which it "
                                  "summarises" % (n["asserts"], t["asserts"], t["id"])))
-        if n["kind"] == "summary":
-            if "*" in {t for t, _ in n["omits"]}:
-                continue
-            req_h, req_l = disclosure_gaps(nodes, nid)
-            silent = sorted(req_h)
-            if silent:
-                problems.append(("WARN", "undisclosed", nid,
-                                 "requires hypotheses its text does not state, with no explicit omission: "
-                                 + ", ".join(silent)))
-            silent_lim = sorted(req_l)
-            if silent_lim:
-                problems.append(("WARN", "undisclosed-limit", nid,
-                                 "inherits limits its text does not state, with no explicit omission: "
-                                 + ", ".join(silent_lim)))
+        if n["kind"] in ("summary", "interpretation"):
+            gaps = disclosure_gaps(nodes, nid)
+            for cat in ("undisclosed", "undisclosed-limit", "delegated"):
+                items = [t for t, c, _ in gaps if c == cat]
+                if items:
+                    label = {"undisclosed": "requires hypotheses its text does not state, with no explicit omission",
+                             "undisclosed-limit": "inherits limits its text does not state, with no explicit "
+                                                  "omission",
+                             "delegated": "requires, through a pointer, what its text does not state"}[cat]
+                    problems.append(("WARN", cat, nid, label + ": " + ", ".join(items)))
+            for cat in ("omitted", "omitted-blanket", "upstream"):
+                items = ["%s%s" % (t, " [%s]" % d if d and cat != "upstream" else "") for t, c, d in gaps if c == cat]
+                if items:
+                    problems.append(("NOTE", cat, nid, "%s: %s" % ({"omitted": "explicitly omitted",
+                                                                    "omitted-blanket": "covered by omits=*",
+                                                                    "upstream": "behind a named or omitted premise"}
+                                                                   [cat], ", ".join(items))))
     return closures, limits
 
 
@@ -522,7 +599,7 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     base = os.path.dirname(os.path.abspath(cfg_path))
-    for k in ("stubs", "validations", "out_dir", "contestations"):
+    for k in ("stubs", "validations", "out_dir", "contestations", "validation_log"):
         if cfg.get(k):
             cfg[k] = os.path.join(base, cfg[k])
     root = root_override or cfg["root"]
@@ -530,6 +607,8 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     closures, limits = check(nodes, retired, problems)
     validations = validations_override if validations_override is not None else load_json(cfg["validations"], {})
     states, degree = impact(nodes, validations)
+    orphans = sorted(k for k in validations if k not in states)
+    levels = {k: validations[k].get("level", "unrecorded") for k, st in states.items() if st == "valid"}
     contests = load_json(cfg["contestations"], []) if cfg.get("contestations") else []
     for c in contests:
         c["changed"] = []
@@ -540,7 +619,7 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
                 c["changed"].append(party)
     return {"cfg": cfg, "root": root, "nodes": nodes, "retired": retired, "problems": problems, "files": files,
             "closures": closures, "limits": limits, "states": states, "degree": degree, "validations": validations,
-            "contests": contests, "stub_mode": stub_mode}
+            "contests": contests, "stub_mode": stub_mode, "orphans": orphans, "levels": levels}
 
 
 def consumers_of(nodes, target):
@@ -594,22 +673,25 @@ def report(res):
     L.append("")
     errs = [p for p in problems if p[0] == "ERROR"]
     warns = [p for p in problems if p[0] == "WARN"]
-    L.append("## Checks: %d errors, %d warnings" % (len(errs), len(warns)))
+    notes = [p for p in problems if p[0] == "NOTE"]
+    L.append("## Checks: %d errors, %d warnings, %d notes" % (len(errs), len(warns), len(notes)))
     L.append("")
-    for p in errs + warns:
+    for p in errs + warns + notes:
         L.append("- **%s** `%s` on `%s`: %s" % (p[0], p[1], p[2], p[3]))
     if not problems:
         L.append("None.")
     L.append("")
-    gaps = [p for p in problems if p[1] in ("undisclosed", "undisclosed-limit")]
-    L.append("## Required but not stated: %d summaries" % len({p[2] for p in gaps}))
+    cats = ("undisclosed", "undisclosed-limit", "delegated", "omitted-blanket", "omitted", "upstream")
+    gaps = [p for p in problems if p[1] in cats]
+    L.append("## Required but not stated: %d statements" % len({p[2] for p in gaps}))
     L.append("")
-    L.append("What a summary's sources require and its own text does not state, with no explicit omission. These "
-             "are kept as warnings on purpose: adding the edge would make the text look as if it said it.")
+    L.append("What a statement's sources require and its own text does not state. Nothing is dropped: an explicit "
+             "omission or a blanket only changes the category (warnings: undisclosed, undisclosed-limit, delegated; "
+             "notes: omitted-blanket, omitted, upstream). Adding an edge instead would make the text look as if it "
+             "said it.")
     L.append("")
-    for p in sorted(gaps, key=lambda p: (p[2], p[1])):
-        L.append("- `%s` (%s): %s" % (p[2], "limit" if p[1] == "undisclosed-limit" else "hypothesis",
-                                      p[3].split(": ", 1)[1]))
+    for p in sorted(gaps, key=lambda p: (p[2], cats.index(p[1]))):
+        L.append("- `%s` %s: %s" % (p[2], p[1], p[3].split(": ", 1)[1]))
     if not gaps:
         L.append("None.")
     L.append("")
@@ -631,6 +713,16 @@ def report(res):
         counts[st] = counts.get(st, 0) + 1
     L.append("## Links: %s" % ", ".join("%s %d" % kv for kv in sorted(counts.items())))
     L.append("")
+    lv = {}
+    for x in res["levels"].values():
+        lv[x] = lv.get(x, 0) + 1
+    L.append("Valid links by validation level: %s. A technical validation is not an author's confirmation, and "
+             "neither is an independent review." % (", ".join("%s %d" % kv for kv in sorted(lv.items())) or "none"))
+    L.append("")
+    if res["orphans"]:
+        L.append("Orphan validations (links that no longer exist; kept, never reused silently): %d: %s."
+                 % (len(res["orphans"]), ", ".join("`%s`" % o for o in res["orphans"])))
+        L.append("")
     bad = sorted(k for k, st in states.items() if st != "valid")
     for k in bad:
         c, t, tg = k.split("|")
@@ -666,15 +758,23 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="extract, check, compute impact; write registry.json and REPORT.md")
     b.add_argument("--config", required=True)
-    v = sub.add_parser("validate", help="record that a person confirmed links for the current versions")
+    v = sub.add_parser("validate", help="record a confirmation of links for the current versions of both ends")
     v.add_argument("--config", required=True)
     v.add_argument("--by", required=True)
-    v.add_argument("--note", default="")
+    v.add_argument("--level", required=True, choices=LEVELS)
+    v.add_argument("--note", required=True)
+    v.add_argument("--review-ref", default="", help="report file of the independent review (level review)")
     v.add_argument("--hold", default="", help="record the link as held (not valid) for this reason")
+    v.add_argument("--release-hold", default="", help="reason for releasing a held link (required to change it)")
     g = v.add_mutually_exclusive_group(required=True)
     g.add_argument("--edge", action="append", help="consumer|type|target")
     g.add_argument("--all-current", action="store_true",
-                   help="every link in its current state; only for a first baseline (refused if validations exist)")
+                   help="every link in its current state: only for a first baseline (refused once any validation "
+                        "or log entry exists)")
+    mg = sub.add_parser("migrate-fp", help="move validations to the current fingerprint scheme where the recorded "
+                                          "fingerprints prove the contract content unchanged")
+    mg.add_argument("--config", required=True)
+    mg.add_argument("--by", required=True)
     k = sub.add_parser("contest", help="record a concern between statements (not a dependency)")
     k.add_argument("--config", required=True)
     k.add_argument("--id", required=True)
@@ -691,28 +791,68 @@ def main():
     if args.cmd == "build":
         write_outputs(res)
         errs = sum(p[0] == "ERROR" for p in res["problems"])
-        print("nodes %d, edges %d, errors %d, warnings %d, links not valid %d"
+        print("nodes %d, edges %d, errors %d, warnings %d, notes %d, links not valid %d"
               % (len(nodes), sum(len(n["edges"]) for n in nodes.values()), errs,
-                 sum(p[0] == "WARN" for p in res["problems"]),
+                 sum(p[0] == "WARN" for p in res["problems"]), sum(p[0] == "NOTE" for p in res["problems"]),
                  sum(st != "valid" for st in res["states"].values())))
         sys.exit(1 if errs else 0)
-    if args.cmd == "validate":
+    if args.cmd in ("validate", "migrate-fp"):
         vals = res["validations"]
-        if args.all_current and vals:
-            sys.exit("refused: validations already exist; revalidate links one by one with --edge")
-        keys = list(res["states"]) if args.all_current else args.edge
-        today = datetime.date.today().isoformat()
-        for k in keys:
-            c, t, tg = k.split("|")
-            if k not in res["states"]:
-                sys.exit("no such link: " + k)
-            vals[k] = {"consumer_fp": nodes[c]["fp"], "target_fp": nodes[tg]["fp"], "by": args.by,
-                       "date": today, "note": args.note}
-            if args.hold:
-                vals[k]["hold"] = args.hold
+        log_path = res["cfg"].get("validation_log") or os.path.splitext(res["cfg"]["validations"])[0] + "-log.jsonl"
+        stamp = datetime.datetime.now().isoformat(timespec="seconds")
+        entries = []
+        if args.cmd == "migrate-fp":
+            moved = 0
+            for k, rec in sorted(vals.items()):
+                if k not in res["states"] or res["states"][k] == "valid" or res["states"][k].startswith("held"):
+                    continue
+                c, t, tg = k.split("|")
+                # Only legacy (scheme-1) records can be migrated: a scheme-2 record already covers the omissions.
+                if rec.get("fp_scheme", 1) == 1 and rec["consumer_fp"] == nodes[c]["fp_v1"] \
+                        and rec["target_fp"] == nodes[tg]["fp_v1"]:
+                    rec["consumer_fp"], rec["target_fp"] = nodes[c]["fp"], nodes[tg]["fp"]
+                    rec["fp_scheme"] = 2
+                    entries.append({"time": stamp, "action": "migrate-fp", "link": k, "by": args.by,
+                                    "note": "fingerprint scheme 2; recorded scheme-1 fingerprints equal the current "
+                                            "contract, so its content is unchanged"})
+                    moved += 1
+            print("migrated %d links" % moved)
+        else:
+            if args.all_current:
+                if vals or os.path.exists(res["cfg"]["validations"]) or (os.path.exists(log_path)
+                                                                        and os.path.getsize(log_path)):
+                    sys.exit("refused: a validation file or log already exists; validate links one by one with "
+                             "--edge")
+            if args.level == "review" and not args.review_ref:
+                sys.exit("refused: level review needs --review-ref")
+            keys = list(res["states"]) if args.all_current else args.edge
+            today = datetime.date.today().isoformat()
+            for k in keys:
+                if k not in res["states"]:
+                    sys.exit("no such link: " + k)
+                if vals.get(k, {}).get("hold") and not args.release_hold and not args.hold:
+                    sys.exit("refused: %s carries a hold (%s), whatever its current state; pass --release-hold "
+                             "with a reason, or --hold to renew it" % (k, vals[k]["hold"]))
+            for k in keys:
+                c, t, tg = k.split("|")
+                prev = vals.get(k, {})
+                vals[k] = {"consumer_fp": nodes[c]["fp"], "target_fp": nodes[tg]["fp"], "by": args.by,
+                           "level": args.level, "date": today, "note": args.note, "fp_scheme": 2}
+                if args.review_ref:
+                    vals[k]["review_ref"] = args.review_ref
+                if args.hold:
+                    vals[k]["hold"] = args.hold
+                action = "hold" if args.hold else ("release-hold" if prev.get("hold") else "validate")
+                entries.append({"time": stamp, "action": action, "link": k, "by": args.by, "level": args.level,
+                                "note": args.note, "hold": args.hold, "release_reason": args.release_hold,
+                                "previous": prev or None, "consumer_fp": nodes[c]["fp"],
+                                "target_fp": nodes[tg]["fp"]})
+            print("recorded %d links" % len(keys))
         with open(res["cfg"]["validations"], "w", encoding="utf-8") as fh:
             json.dump(vals, fh, indent=2, ensure_ascii=False, sort_keys=True)
-        print("validated %d links" % len(keys))
+        with open(log_path, "a", encoding="utf-8") as fh:
+            for e in entries:
+                fh.write(json.dumps(e, ensure_ascii=False) + "\n")
     if args.cmd == "contest":
         path = res["cfg"]["contestations"]
         items = [c for c in load_json(path, []) if c["id"] != args.id]
