@@ -55,6 +55,16 @@ Conventions:
     an error, and no validation other than --hold is accepted until it is restored or closed with close-hold,
     which is logged with its reason: correction, consumer-retired, or replaced (the obligation moves to a current
     link held with the same debt code).
+  - A gap once observed does not disappear without an explicit disposition. The gap ledger (config key
+    gap_ledger, created once with build --init-ledger) is append-only and hash-chained (seq, prev); its chain is
+    checked on every build. Each build appends what it observes: every computed disclosure gap of a summary (per
+    consumer and premise, whatever its category) and every consumer that has validation records. A consumer that
+    had validations or observed gaps and is no longer a statement (annotation removed, retired) is a WARN
+    consumer-gone, with its old links, holds and gaps; an observed gap that is no longer computed (the premise or the
+    summary reclassified, the text or annotation changed) is a WARN gap-vanished. Each stays until acknowledge
+    records a decision (resolved-in-text, reclassified, annotation-corrected, removed, retired) with a reason, one
+    gap or consumer per call. A gap that reappears is observed again. The ledger completes the computed alerts; it
+    is not edited by hand, and an acknowledgement does not close a hold (close-hold does).
   - A contestation is never overwritten: revising one needs a reason, and its previous versions (with any
     pending re-examination) are kept in its history and shown in the report.
   - Stubs are pinned to a full commit sha that must exist in the repository (never a branch name).
@@ -66,6 +76,7 @@ Conventions:
     --level author are taken as given), and --review-ref is only checked to name an existing file, not that
     the file is a review of that link. Releasing holds one per call in a loop is possible; each release is logged.
     The contestations file and the debts file are plain files: a hand edit of them is not compared with a log.
+    Truncating the tail of the gap ledger keeps its chain valid; it is visible only in the versioned history.
     The reason of omits=*[...] is self-declared: the tool records it and does not judge it.
   - Known limits: the cites check is lexical (any \\ref, \\cite, "Section", "above" counts as a reference, even one
     pointing elsewhere), and markup that does not change the normalised text (e.g. <del>) does not change a
@@ -500,7 +511,7 @@ def find_cycles(nodes):
     return cycles
 
 
-def check(nodes, retired, problems):
+def check(nodes, retired, problems, gaps_out=None):
     for nid, n in nodes.items():
         for e in n["edges"]:
             t = e["target"]
@@ -575,6 +586,8 @@ def check(nodes, retired, problems):
                                  "summarises" % (n["asserts"], t["asserts"], t["id"])))
         if n["kind"] in ("summary", "interpretation"):
             gaps = disclosure_gaps(nodes, nid)
+            if gaps_out is not None:
+                gaps_out[nid] = {t: c for t, c, _ in gaps}
             for cat in ("undisclosed", "undisclosed-limit", "delegated"):
                 items = [t for t, c, _ in gaps if c == cat]
                 if items:
@@ -732,6 +745,112 @@ def known_debt_codes(cfg):
         return set(re.findall(r"^\| (D-[A-Za-z0-9-]+) \|", fh.read(), re.M))
 
 
+LEDGER_ACTIONS = {"observe", "observe-consumer", "acknowledge"}
+ACK_DECISIONS = ("resolved-in-text", "reclassified", "annotation-corrected", "removed", "retired")
+
+
+def line_hash(raw):
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def replay_ledger(path):
+    """Replay the gap ledger: an append-only, hash-chained record of the gaps and consumers observed by the
+    builds, and of the explicit dispositions taken when they disappear.
+
+    Returns (state, problems, last) where state holds the active observed gaps {(consumer, gap): entry}, the
+    observed consumers {consumer: entry}, the acknowledged dispositions, and last is (seq, hash) of the last line.
+    The ledger is not an edited registry: observations are appended by build, dispositions by acknowledge."""
+    state = {"gaps": {}, "consumers": {}, "acks": [], "acked_gone": set()}
+    bad, seq, prev = [], 0, ""
+    with open(path, encoding="utf-8") as fh:
+        raw_lines = [ln.rstrip("\n") for ln in fh if ln.strip()]
+    for raw in raw_lines:
+        seq += 1
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            e = None
+        if not isinstance(e, dict) or e.get("action") not in LEDGER_ACTIONS or not isinstance(e.get("consumer"), str):
+            bad.append("line %d is not a valid ledger entry" % seq)
+            prev = line_hash(raw)
+            continue
+        if e.get("seq") != seq or e.get("prev") != prev:
+            bad.append("line %d breaks the chain (seq or prev hash differs: an entry was edited, removed or "
+                       "reordered)" % seq)
+        prev = line_hash(raw)
+        c, act = e["consumer"], e["action"]
+        if act == "observe":
+            if not isinstance(e.get("gap"), str):
+                bad.append("line %d: observe without a gap" % seq)
+                continue
+            state["gaps"][(c, e["gap"])] = e
+        elif act == "observe-consumer":
+            state["consumers"][c] = e
+            state["acked_gone"].discard(c)
+        else:
+            if e.get("decision") not in ACK_DECISIONS or len(re.sub(r"\s", "", e.get("reason") or "")) < 30 \
+                    or not e.get("by"):
+                bad.append("line %d: acknowledgement without a known decision, a reason of 30 non-blank "
+                           "characters, or its author" % seq)
+                continue
+            if e.get("gone"):
+                state["consumers"].pop(c, None)
+                state["acked_gone"].add(c)
+                for k in [k for k in state["gaps"] if k[0] == c]:
+                    state["gaps"].pop(k)
+            else:
+                if (c, e.get("gap")) not in state["gaps"]:
+                    bad.append("line %d: acknowledges gap %s of %s, not observed" % (seq, e.get("gap"), c))
+                state["gaps"].pop((c, e.get("gap")), None)
+            state["acks"].append(e)
+    return state, bad, (seq, prev)
+
+
+def ledger_findings(state, nodes, retired, gaps_now, validations):
+    """Consumers that disappeared and observed gaps that are no longer computed, both pending a disposition."""
+    gone = {}
+    known = set(state["consumers"]) | ({k.split("|")[0] for k in validations} - state["acked_gone"])
+    for c in sorted(known):
+        if c in nodes:
+            continue
+        links = sorted(k for k in validations if k.split("|")[0] == c)
+        if c in state["consumers"]:
+            links = sorted(set(links) | set(state["consumers"][c].get("links", [])))
+        gone[c] = {"retired": retired.get(c), "links": links,
+                   "holds": sorted("%s (%s)" % (k, validations[k]["hold"]) for k in links
+                                   if validations.get(k, {}).get("hold")),
+                   "gaps": sorted(g for (cc, g) in state["gaps"] if cc == c)}
+    vanished = sorted((c, g) for (c, g) in state["gaps"] if c in nodes and g not in gaps_now.get(c, {}))
+    return gone, vanished
+
+
+def ledger_new_entries(state, last, nodes, gaps_now, validations):
+    """Observations a build appends: gaps computed now and not active, consumers with validations not observed."""
+    out = []
+    for c in sorted(gaps_now):
+        for g in sorted(gaps_now[c]):
+            if (c, g) not in state["gaps"]:
+                out.append({"action": "observe", "consumer": c, "gap": g, "category": gaps_now[c][g],
+                            "location": nodes[c]["location"]})
+    with_vals = {k.split("|")[0] for k in validations}
+    for c in sorted(with_vals & set(nodes)):
+        if c not in state["consumers"]:
+            out.append({"action": "observe-consumer", "consumer": c, "location": nodes[c]["location"],
+                        "kind": nodes[c]["kind"], "links": sorted(k for k in validations if k.split("|")[0] == c)})
+    return out
+
+
+def append_ledger(path, last, entries, stamp):
+    seq, prev = last
+    with open(path, "a", encoding="utf-8") as fh:
+        for e in entries:
+            seq += 1
+            e = {"seq": seq, "prev": prev, "time": stamp} | e
+            raw = json.dumps(e, ensure_ascii=False, sort_keys=True)
+            fh.write(raw + "\n")
+            prev = line_hash(raw)
+
+
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -744,12 +863,13 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     with open(cfg_path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     base = os.path.dirname(os.path.abspath(cfg_path))
-    for k in ("stubs", "validations", "out_dir", "contestations", "validation_log", "debts_file"):
+    for k in ("stubs", "validations", "out_dir", "contestations", "validation_log", "debts_file", "gap_ledger"):
         if cfg.get(k):
             cfg[k] = os.path.join(base, cfg[k])
     root = root_override or cfg["root"]
     nodes, retired, problems, files = build(cfg, root, stub_mode)
-    closures, limits = check(nodes, retired, problems)
+    gaps_now = {}
+    closures, limits = check(nodes, retired, problems, gaps_now)
     validations = validations_override if validations_override is not None else load_json(cfg["validations"], {})
     states, degree = impact(nodes, validations)
     orphans = sorted(k for k in validations if k not in states)
@@ -781,6 +901,32 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
             problems.append(("ERROR", "validation-log-missing", "validations", "validations exist without a log"))
         for k, why in (mism or []):
             problems.append(("ERROR", "validation-log-mismatch", k, why))
+    ledger = {"configured": bool(cfg.get("gap_ledger")), "gone": {}, "vanished": [], "acks": [], "new": [],
+              "last": (0, ""), "ok": False}
+    if cfg.get("gap_ledger") and validations_override is None:
+        lp = cfg["gap_ledger"]
+        if not os.path.exists(lp):
+            problems.append(("ERROR", "gap-ledger-missing", "ledger", "configured gap ledger %s not found; create "
+                             "it once with build --init-ledger" % lp))
+        else:
+            lstate, lbad, last = replay_ledger(lp)
+            for why in lbad:
+                problems.append(("ERROR", "gap-ledger-inconsistent", "ledger", why))
+            gone, vanished = ledger_findings(lstate, nodes, retired, gaps_now, validations)
+            for c, g in sorted(gone.items()):
+                problems.append(("WARN", "consumer-gone", c, "a consumer with validations or observed gaps is no "
+                                 "longer a statement%s; links %s; holds %s; observed gaps %s; pending an explicit "
+                                 "disposition (acknowledge --gone)" % (
+                                     " (retired, by=%s: %s)" % (g["retired"]["by"] or "nothing",
+                                                                g["retired"]["reason"]) if g["retired"] else "",
+                                     ", ".join(g["links"]) or "none", ", ".join(g["holds"]) or "none",
+                                     ", ".join(g["gaps"]) or "none")))
+            for c, g in vanished:
+                problems.append(("WARN", "gap-vanished", c, "the gap %s (first observed %s as %s) is no longer "
+                                 "computed; disappearance to examine (acknowledge --gap)"
+                                 % (g, lstate["gaps"][(c, g)].get("time"), lstate["gaps"][(c, g)].get("category"))))
+            ledger.update({"gone": gone, "vanished": vanished, "acks": lstate["acks"], "last": last, "ok": not lbad,
+                           "state": lstate, "new": ledger_new_entries(lstate, last, nodes, gaps_now, validations)})
     levels = {k: validations[k].get("level", "unrecorded") for k, st in states.items() if st == "valid"}
     contests = load_json(cfg["contestations"], []) if cfg.get("contestations") else []
     for c in contests:
@@ -793,7 +939,7 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     return {"cfg": cfg, "root": root, "nodes": nodes, "retired": retired, "problems": problems, "files": files,
             "closures": closures, "limits": limits, "states": states, "degree": degree, "validations": validations,
             "contests": contests, "stub_mode": stub_mode, "orphans": orphans, "levels": levels,
-            "orphan_holds": orphan_holds, "closed_holds": closed}
+            "orphan_holds": orphan_holds, "closed_holds": closed, "gaps_now": gaps_now, "ledger": ledger}
 
 
 def consumers_of(nodes, target):
@@ -888,6 +1034,25 @@ def report(res):
     if not res["contests"]:
         L.append("None.")
     L.append("")
+    led = res["ledger"]
+    if led["configured"]:
+        L.append("## Gap dispositions")
+        L.append("")
+        L.append("A gap or consumer once observed does not disappear without an explicit disposition. The gap ledger "
+                 "(appended by build, hash-chained) records what was observed; acknowledge records a decision.")
+        L.append("")
+        L.append("- Consumers gone, pending: %d%s" % (len(led["gone"]), "".join(
+            "\n  - `%s`: links %s; holds %s; observed gaps %s" % (c, ", ".join(g["links"]) or "none",
+                                                             ", ".join(g["holds"]) or "none",
+                                                             ", ".join(g["gaps"]) or "none")
+            for c, g in sorted(led["gone"].items()))))
+        L.append("- Gaps vanished, to examine: %d%s" % (len(led["vanished"]), "".join(
+            "\n  - `%s`: %s" % (c, g) for c, g in led["vanished"])))
+        L.append("- Dispositions recorded: %d%s" % (len(led["acks"]), "".join(
+            "\n  - `%s` %s, %s by %s on %s: %s" % (a["consumer"], "(gone)" if a.get("gone") else a.get("gap"),
+                                                 a["decision"], a["by"], a.get("time"), a["reason"])
+            for a in led["acks"])))
+        L.append("")
     counts = {}
     for st in states.values():
         counts[st] = counts.get(st, 0) + 1
@@ -953,6 +1118,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="extract, check, compute impact; write registry.json and REPORT.md")
     b.add_argument("--config", required=True)
+    b.add_argument("--init-ledger", action="store_true", help="create the gap ledger once (refused if it exists)")
     v = sub.add_parser("validate", help="record a confirmation of links for the current versions of both ends")
     v.add_argument("--config", required=True)
     v.add_argument("--by", required=True)
@@ -966,6 +1132,15 @@ def main():
     g.add_argument("--all-current", action="store_true",
                    help="every link in its current state: only for a first baseline (refused once any validation "
                         "or log entry exists)")
+    a = sub.add_parser("acknowledge", help="record an explicit disposition for a vanished gap or a gone consumer")
+    a.add_argument("--config", required=True)
+    a.add_argument("--consumer", required=True)
+    ag = a.add_mutually_exclusive_group(required=True)
+    ag.add_argument("--gap", help="the observed gap of that consumer that is no longer computed")
+    ag.add_argument("--gone", action="store_true", help="the consumer itself is no longer a statement")
+    a.add_argument("--decision", required=True, choices=ACK_DECISIONS)
+    a.add_argument("--reason", required=True, help="why, in at least 30 non-blank characters")
+    a.add_argument("--by", required=True)
     h = sub.add_parser("close-hold", help="close a hold whose link no longer exists (one per call, logged)")
     h.add_argument("--config", required=True)
     h.add_argument("--edge", required=True, help="the orphaned held link, consumer|type|target")
@@ -988,9 +1163,23 @@ def main():
     c.add_argument("--config", required=True)
     c.add_argument("id")
     args = ap.parse_args()
+    if args.cmd == "build" and args.init_ledger:
+        with open(args.config, encoding="utf-8") as fh:
+            lp = json.load(fh).get("gap_ledger")
+        if not lp:
+            sys.exit("refused: no gap_ledger in the config")
+        lp = os.path.join(os.path.dirname(os.path.abspath(args.config)), lp)
+        if os.path.exists(lp):
+            sys.exit("refused: the gap ledger already exists")
+        open(lp, "w").close()
     res = run(args.config)
     nodes = res["nodes"]
     if args.cmd == "build":
+        led = res["ledger"]
+        if led["configured"] and led["ok"] and led["new"]:
+            append_ledger(res["cfg"]["gap_ledger"], led["last"], led["new"],
+                          datetime.datetime.now().isoformat(timespec="seconds"))
+            print("gap ledger: %d observations appended" % len(led["new"]))
         write_outputs(res)
         errs = sum(p[0] == "ERROR" for p in res["problems"])
         print("nodes %d, edges %d, errors %d, warnings %d, notes %d, links not valid %d"
@@ -1124,6 +1313,31 @@ def main():
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(items, fh, indent=2, ensure_ascii=False)
         print("recorded", args.id)
+    if args.cmd == "acknowledge":
+        led = res["ledger"]
+        if not led["configured"] or not led["ok"]:
+            sys.exit("refused: no consistent gap ledger")
+        if len(re.sub(r"\s", "", args.reason)) < 30:
+            sys.exit("refused: the reason must state why in at least 30 non-blank characters")
+        c = args.consumer
+        if args.gone:
+            if c not in led["gone"]:
+                sys.exit("refused: %s is not a gone consumer pending a disposition" % c)
+            g = led["gone"][c]
+            entry = {"action": "acknowledge", "consumer": c, "gone": True, "decision": args.decision,
+                     "reason": args.reason, "by": args.by, "links": g["links"], "holds": g["holds"], "gaps": g["gaps"],
+                     "retired": g["retired"]}
+        else:
+            if (c, args.gap) not in led["vanished"]:
+                sys.exit("refused: %s of %s is not a vanished gap pending a disposition" % (args.gap, c))
+            entry = {"action": "acknowledge", "consumer": c, "gap": args.gap, "decision": args.decision,
+                     "reason": args.reason, "by": args.by,
+                     "observed": led["state"]["gaps"][(c, args.gap)].get("time"),
+                     "category": led["state"]["gaps"][(c, args.gap)].get("category"),
+                     "consumer_kind": nodes[c]["kind"], "consumer_fp": nodes[c]["fp"]}
+        append_ledger(res["cfg"]["gap_ledger"], led["last"], [entry],
+                      datetime.datetime.now().isoformat(timespec="seconds"))
+        print("acknowledged", c, args.gap or "(gone)")
     if args.cmd == "consumers":
         seen, frontier, d = {}, [args.id], 0
         while frontier:
