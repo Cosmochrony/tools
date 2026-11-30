@@ -76,7 +76,15 @@ Conventions:
     --level author are taken as given), and --review-ref is only checked to name an existing file, not that
     the file is a review of that link. Releasing holds one per call in a loop is possible; each release is logged.
     The contestations file and the debts file are plain files: a hand edit of them is not compared with a log.
-    Truncating the tail of the gap ledger keeps its chain valid; it is visible only in the versioned history.
+    The gap ledger's head (seq and hash of its last line) is recorded in the validation log after every append
+    (observation or acknowledgement), so a ledger that is emptied, cut, replaced or reverted is an error
+    (gap-ledger-truncated), a missing ledger is never re-created once a head is recorded, and a configuration
+    without gap_ledger is an error while validations or a log exist. Detection is not reconstruction: observations
+    that were never committed to version control cannot be recovered from git; the exact file must be restored
+    from a backup, or their loss stays an open error. An interrupted write leaves the ledger ahead of its recorded
+    head (gap-ledger-head-behind); it is recovered only by an explicit, logged record-ledger-head, never by a
+    re-initialisation. A coordinated rollback or rewrite of both the ledger and the validation log (or of the git
+    history) is not detectable.
     The reason of omits=*[...] is self-declared: the tool records it and does not judge it.
   - Known limits: the cites check is lexical (any \\ref, \\cite, "Section", "above" counts as a reference, even one
     pointing elsewhere), and markup that does not change the normalised text (e.g. <del>) does not change a
@@ -658,6 +666,7 @@ def impact(nodes, validations):
 
 FIELDS = ("consumer_fp", "target_fp", "level", "hold", "review_ref")
 LOG_ACTIONS = {"validate", "hold", "release-hold", "import-level", "checkpoint", "migrate-fp", "close-hold"}
+HEAD_ACTION = "ledger-head"
 
 
 def replay_log(path):
@@ -674,6 +683,10 @@ def replay_log(path):
                 e = json.loads(ln)
             except ValueError:
                 e = None
+            if isinstance(e, dict) and e.get("action") == HEAD_ACTION:
+                if not (isinstance(e.get("seq"), int) and isinstance(e.get("head"), str)):
+                    state.setdefault("<malformed log entries>", {"malformed": 0})["malformed"] += 1
+                continue
             ok = isinstance(e, dict) and isinstance(e.get("link"), str) and e["link"].count("|") == 2 \
                 and e.get("action") in LOG_ACTIONS and (e.get("action") == "migrate-fp" or all(
                     isinstance(e.get(f), str) for f in ("consumer_fp", "target_fp", "level")))
@@ -851,6 +864,40 @@ def append_ledger(path, last, entries, stamp):
             raw = json.dumps(e, ensure_ascii=False, sort_keys=True)
             fh.write(raw + "\n")
             prev = line_hash(raw)
+    return seq, prev
+
+
+def log_path_of(cfg):
+    return cfg.get("validation_log") or os.path.splitext(cfg["validations"])[0] + "-log.jsonl"
+
+
+def recorded_head(log_path):
+    """The last ledger head (seq, head) recorded in the validation log, or None."""
+    head = None
+    if log_path and os.path.exists(log_path):
+        with open(log_path, encoding="utf-8") as fh:
+            for ln in fh:
+                try:
+                    e = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("action") == HEAD_ACTION and isinstance(e.get("seq"), int):
+                    head = (e["seq"], e.get("head"))
+    return head
+
+
+def record_head(log_path, seq, head, by, cause, reason=""):
+    """Anchor the ledger head in the validation log; written after the ledger, so an interruption leaves the ledger
+    ahead of its recorded head (detected, recovered with record-ledger-head), never behind."""
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"time": datetime.datetime.now().isoformat(timespec="seconds"), "action": HEAD_ACTION,
+                             "seq": seq, "head": head, "by": by, "cause": cause, "reason": reason},
+                            ensure_ascii=False) + "\n")
+
+
+def ledger_hashes(path):
+    with open(path, encoding="utf-8") as fh:
+        return [line_hash(ln.rstrip("\n")) for ln in fh if ln.strip()]
 
 
 def load_json(path, default):
@@ -895,7 +942,7 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
         elif codes is not None and m.group(1) not in codes:
             problems.append(("ERROR", "hold-unknown-debt", k, "debt code %s is not (or no longer) a row of %s"
                              % (m.group(1), os.path.basename(cfg["debts_file"]))))
-    log_path = cfg.get("validation_log") or os.path.splitext(cfg["validations"])[0] + "-log.jsonl"
+    log_path = log_path_of(cfg)
     closed = closed_holds(log_path) if validations_override is None else []
     if validations_override is None:
         mism = log_mismatches(validations, log_path)
@@ -905,15 +952,44 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
             problems.append(("ERROR", "validation-log-mismatch", k, why))
     ledger = {"configured": bool(cfg.get("gap_ledger")), "gone": {}, "vanished": [], "acks": [], "new": [],
               "last": (0, ""), "ok": False}
+    rec_head = recorded_head(log_path) if validations_override is None else None
+    ledger["recorded_head"] = rec_head
+    if validations_override is None and not cfg.get("gap_ledger") and (
+            validations or rec_head or (os.path.exists(log_path) and os.path.getsize(log_path))):
+        problems.append(("ERROR", "gap-ledger-unconfigured", "ledger", "validations or a validation log exist but no "
+                         "gap_ledger is configured: observed gaps and pending dispositions would be ignored"))
     if cfg.get("gap_ledger") and validations_override is None:
         lp = cfg["gap_ledger"]
         if not os.path.exists(lp):
-            problems.append(("ERROR", "gap-ledger-missing", "ledger", "configured gap ledger %s not found; create "
-                             "it once with build --init-ledger" % lp))
+            problems.append(("ERROR", "gap-ledger-missing", "ledger", (
+                "gap ledger %s not found, while its head (seq %d) is recorded in the validation log: restore the exact "
+                "file from version control or a backup (it is never re-created)" % (lp, rec_head[0])) if rec_head
+                else "configured gap ledger %s not found; create it once with build --init-ledger" % lp))
         else:
             lstate, lbad, last = replay_ledger(lp)
             for why in lbad:
                 problems.append(("ERROR", "gap-ledger-inconsistent", "ledger", why))
+            hashes = ledger_hashes(lp)
+            if rec_head is None:
+                if hashes:
+                    lbad.append("head unrecorded")
+                    problems.append(("ERROR", "gap-ledger-head-unrecorded", "ledger", "the ledger has %d entries but "
+                                     "no head is recorded in the validation log; after checking it, record it with "
+                                     "record-ledger-head" % len(hashes)))
+            elif len(hashes) < rec_head[0] or hashes[rec_head[0] - 1] != rec_head[1]:
+                lbad.append("truncated")
+                problems.append(("ERROR", "gap-ledger-truncated", "ledger", "the ledger (%d entries) does not contain "
+                                 "the head recorded in the validation log (seq %d, %s): it was emptied, cut, replaced "
+                                 "or reverted, and observations may be lost; restore the exact file (version control "
+                                 "or backup). Lost entries that were never committed cannot be reconstructed"
+                                 % (len(hashes), rec_head[0], rec_head[1])))
+            elif len(hashes) > rec_head[0]:
+                lbad.append("ahead")
+                problems.append(("ERROR", "gap-ledger-head-behind", "ledger", "the ledger has %d entries beyond the "
+                                 "head recorded in the validation log (seq %d): a write was interrupted between the "
+                                 "ledger and the log, or entries were appended by hand; check them, then record the "
+                                 "head explicitly with record-ledger-head" % (len(hashes) - rec_head[0],
+                                                                               rec_head[0])))
             gone, vanished = ledger_findings(lstate, nodes, retired, gaps_now, validations)
             for c, g in sorted(gone.items()):
                 problems.append(("WARN", "consumer-gone", c, "a consumer with validations or observed gaps is no "
@@ -1134,6 +1210,11 @@ def main():
     g.add_argument("--all-current", action="store_true",
                    help="every link in its current state: only for a first baseline (refused once any validation "
                         "or log entry exists)")
+    rh = sub.add_parser("record-ledger-head", help="record the current ledger head after an interrupted write "
+                                                   "(explicit recovery, logged)")
+    rh.add_argument("--config", required=True)
+    rh.add_argument("--by", required=True)
+    rh.add_argument("--reason", required=True, help="what was checked, in at least 30 non-blank characters")
     a = sub.add_parser("acknowledge", help="record an explicit disposition for a vanished gap or a gone consumer")
     a.add_argument("--config", required=True)
     a.add_argument("--consumer", required=True)
@@ -1173,14 +1254,22 @@ def main():
         lp = os.path.join(os.path.dirname(os.path.abspath(args.config)), lp)
         if os.path.exists(lp):
             sys.exit("refused: the gap ledger already exists")
+        with open(args.config, encoding="utf-8") as fh:
+            c0 = json.load(fh)
+        logp = os.path.join(os.path.dirname(os.path.abspath(args.config)),
+                            c0.get("validation_log") or os.path.splitext(c0["validations"])[0] + "-log.jsonl")
+        if recorded_head(logp):
+            sys.exit("refused: a ledger head is recorded in the validation log; restore the exact ledger from "
+                     "version control or a backup instead of creating a new one")
         open(lp, "w").close()
     res = run(args.config)
     nodes = res["nodes"]
     if args.cmd == "build":
         led = res["ledger"]
         if led["configured"] and led["ok"] and led["new"]:
-            append_ledger(res["cfg"]["gap_ledger"], led["last"], led["new"],
-                          datetime.datetime.now().isoformat(timespec="seconds"))
+            seq, head = append_ledger(res["cfg"]["gap_ledger"], led["last"], led["new"],
+                                      datetime.datetime.now().isoformat(timespec="seconds"))
+            record_head(log_path_of(res["cfg"]), seq, head, "build", "observe")
             print("gap ledger: %d observations appended" % len(led["new"]))
         write_outputs(res)
         errs = sum(p[0] == "ERROR" for p in res["problems"])
@@ -1337,9 +1426,25 @@ def main():
                      "observed": led["state"]["gaps"][(c, args.gap)].get("time"),
                      "category": led["state"]["gaps"][(c, args.gap)].get("category"),
                      "consumer_kind": nodes[c]["kind"], "consumer_fp": nodes[c]["fp"]}
-        append_ledger(res["cfg"]["gap_ledger"], led["last"], [entry],
-                      datetime.datetime.now().isoformat(timespec="seconds"))
+        seq, head = append_ledger(res["cfg"]["gap_ledger"], led["last"], [entry],
+                                  datetime.datetime.now().isoformat(timespec="seconds"))
+        record_head(log_path_of(res["cfg"]), seq, head, args.by, "acknowledge")
         print("acknowledged", c, args.gap or "(gone)")
+    if args.cmd == "record-ledger-head":
+        led, lp = res["ledger"], res["cfg"].get("gap_ledger")
+        if not lp or not os.path.exists(lp):
+            sys.exit("refused: no gap ledger")
+        if any(p[1] in ("gap-ledger-inconsistent", "gap-ledger-truncated") for p in res["problems"]):
+            sys.exit("refused: the ledger is inconsistent or does not contain the recorded head; restore the exact "
+                     "file first")
+        if len(re.sub(r"\s", "", args.reason)) < 30:
+            sys.exit("refused: the reason must state what was checked in at least 30 non-blank characters")
+        hashes = ledger_hashes(lp)
+        rec = led.get("recorded_head")
+        if not hashes or (rec and len(hashes) == rec[0]):
+            sys.exit("refused: nothing to record (the recorded head is current)")
+        record_head(log_path_of(res["cfg"]), len(hashes), hashes[-1], args.by, "recovery", args.reason)
+        print("recorded ledger head seq %d (previous: %s)" % (len(hashes), rec[0] if rec else "none"))
     if args.cmd == "consumers":
         seen, frontier, d = {}, [args.id], 0
         while frontier:
