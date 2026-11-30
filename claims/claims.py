@@ -809,7 +809,9 @@ def replay_ledger(path):
 def ledger_findings(state, nodes, retired, gaps_now, validations):
     """Consumers that disappeared and observed gaps that are no longer computed, both pending a disposition."""
     gone = {}
-    known = set(state["consumers"]) | ({k.split("|")[0] for k in validations} - state["acked_gone"])
+    # A consumer is known by its observation, its validation records or its observed gaps (R7-1).
+    known = set(state["consumers"]) | ({k.split("|")[0] for k in validations} - state["acked_gone"]) \
+        | {c for (c, _) in state["gaps"]}
     for c in sorted(known):
         if c in nodes:
             continue
