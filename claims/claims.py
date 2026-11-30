@@ -40,21 +40,33 @@ Conventions:
   - A gap reached through cites stays a warning ("delegated"): turning a link into a pointer does not resolve it.
   - Validations carry a level: technical (checked by the implementing agent or a script), author (confirmed by
     the author), review (confirmed by an independent review, with its reference). Every action is appended to the
-    validation log; a held link can only be released with --release-hold and a note.
+    validation log; a held link can only be released with --release-hold and a note (or, once its link is gone,
+    closed with close-hold).
   - identifies is an identity between two premises of the same kind (one per node): it lets naming one name the
     other. Any other use is an error and is ignored for disclosure, and a premise named only through an identity
     is reported as a note, so an identity can never silently discharge a gap.
-  - The validation log is the source of truth: on every build validations.json is replayed from it, and any
-    record that the log does not produce (a hand-edited level, a removed hold) is an error. --review-ref must be an
-    existing file. A hold reason starts with a debt code ("D-xxx: ..."); a hold is released one link at a time,
-    with a stated reason.
+  - The validation log is the source of truth: on every build validations.json is replayed from it, and a record
+    whose compared fields the log does not produce is an error. The compared fields are the two fingerprints, the
+    level, the hold and the review reference (so a hand-edited level, a removed hold or a changed reference is
+    detected); by, note and date are informative and not compared. --review-ref must be an existing file.
+  - A hold is a persistent obligation. Its reason starts with a debt code ("D-xxx: ...") that must be a row of the
+    debts file on every build, not only when the hold is written. It is released one link at a time, with a stated
+    reason. If its link disappears (annotation removed, edge type changed, consumer retired), the orphaned hold is
+    an error, and no validation other than --hold is accepted until it is restored or closed with close-hold,
+    which is logged with its reason: correction, consumer-retired, or replaced (the obligation moves to a current
+    link held with the same debt code).
+  - A contestation is never overwritten: revising one needs a reason, and its previous versions (with any
+    pending re-examination) are kept in its history and shown in the report.
   - Stubs are pinned to a full commit sha that must exist in the repository (never a branch name).
-  - What the pilot does and does not guarantee: it detects inconsistencies and ordinary bypasses (a hand-edited
-    record, an omission or identity that changes a contract, an alert that would vanish). It does not resist an
+  - What the pilot does and does not guarantee: it detects inconsistencies and ordinary bypasses (a record whose
+    compared fields were hand-edited, an omission or identity that changes a contract, an alert that would vanish,
+    a hold whose link disappears). It does not resist an
     operator who rewrites the evidence coherently: a forged log entry together with the matching validation
     record, or a rewritten git history, is not detectable. Levels are declared, not authenticated (--by and
     --level author are taken as given), and --review-ref is only checked to name an existing file, not that
     the file is a review of that link. Releasing holds one per call in a loop is possible; each release is logged.
+    The contestations file and the debts file are plain files: a hand edit of them is not compared with a log.
+    The reason of omits=*[...] is self-declared: the tool records it and does not judge it.
   - Known limits: the cites check is lexical (any \\ref, \\cite, "Section", "above" counts as a reference, even one
     pointing elsewhere), and markup that does not change the normalised text (e.g. <del>) does not change a
     fingerprint.
@@ -632,7 +644,7 @@ def impact(nodes, validations):
 
 
 FIELDS = ("consumer_fp", "target_fp", "level", "hold", "review_ref")
-LOG_ACTIONS = {"validate", "hold", "release-hold", "import-level", "checkpoint", "migrate-fp"}
+LOG_ACTIONS = {"validate", "hold", "release-hold", "import-level", "checkpoint", "migrate-fp", "close-hold"}
 
 
 def replay_log(path):
@@ -663,7 +675,29 @@ def replay_log(path):
             elif act == "migrate-fp":
                 rec = state.setdefault(k, {})
                 rec["consumer_fp"], rec["target_fp"] = e.get("consumer_fp"), e.get("target_fp")
+            elif act == "close-hold":
+                state.pop(k, None)
     return state
+
+
+def closed_holds(path):
+    """The close-hold entries of the log (orphaned holds closed explicitly, with their reason)."""
+    out = []
+    if not path or not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("action") == "close-hold":
+                out.append(e)
+    return out
+
+
+HOLD_CODE_RE = re.compile(r"(D-[A-Za-z0-9-]+): (.*)$", re.S)
+CLOSE_REASONS = ("correction", "consumer-retired", "replaced")
 
 
 def log_mismatches(validations, path):
@@ -719,8 +753,29 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
     validations = validations_override if validations_override is not None else load_json(cfg["validations"], {})
     states, degree = impact(nodes, validations)
     orphans = sorted(k for k in validations if k not in states)
+    # A hold is a persistent obligation: it survives the disappearance of its link (annotation removed, edge type
+    # changed, consumer retired) and its debt code must stay registered.
+    orphan_holds = sorted(k for k in orphans if validations[k].get("hold"))
+    for k in orphan_holds:
+        problems.append(("ERROR", "orphaned-hold", k, "held link no longer exists (annotation, edge or consumer "
+                         "gone); its gap stays open (%s): restore the link, or close it with close-hold"
+                         % validations[k]["hold"]))
+    codes = known_debt_codes(cfg)
+    if cfg.get("debts_file") and codes is None:
+        problems.append(("ERROR", "debts-file-missing", "debts", "configured debts file %s not found"
+                         % cfg["debts_file"]))
+    for k, rec in sorted(validations.items()):
+        if not rec.get("hold"):
+            continue
+        m = HOLD_CODE_RE.match(rec["hold"])
+        if not m:
+            problems.append(("ERROR", "hold-without-debt-code", k, "hold reason does not start with a debt code"))
+        elif codes is not None and m.group(1) not in codes:
+            problems.append(("ERROR", "hold-unknown-debt", k, "debt code %s is not (or no longer) a row of %s"
+                             % (m.group(1), os.path.basename(cfg["debts_file"]))))
+    log_path = cfg.get("validation_log") or os.path.splitext(cfg["validations"])[0] + "-log.jsonl"
+    closed = closed_holds(log_path) if validations_override is None else []
     if validations_override is None:
-        log_path = cfg.get("validation_log") or os.path.splitext(cfg["validations"])[0] + "-log.jsonl"
         mism = log_mismatches(validations, log_path)
         if mism is None and validations:
             problems.append(("ERROR", "validation-log-missing", "validations", "validations exist without a log"))
@@ -737,7 +792,8 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
                 c["changed"].append(party)
     return {"cfg": cfg, "root": root, "nodes": nodes, "retired": retired, "problems": problems, "files": files,
             "closures": closures, "limits": limits, "states": states, "degree": degree, "validations": validations,
-            "contests": contests, "stub_mode": stub_mode, "orphans": orphans, "levels": levels}
+            "contests": contests, "stub_mode": stub_mode, "orphans": orphans, "levels": levels,
+            "orphan_holds": orphan_holds, "closed_holds": closed}
 
 
 def consumers_of(nodes, target):
@@ -823,6 +879,12 @@ def report(res):
             c["id"], c["kind"], c["status"], c["raised_by"], c["date"], ", ".join("`%s`" % b for b in c["between"]),
             c["text"], "" if not c["changed"] else " **Re-examine: changed since recorded: %s.**"
             % ", ".join(c["changed"])))
+        for hst in c.get("history", []):
+            L.append("  - superseded version of %s (raised by %s on %s), revised by %s on %s: %s.%s Previous text: %s"
+                     % (c["id"], hst.get("raised_by"), hst.get("date"), hst.get("revised_by"), hst.get("revised_on"),
+                        hst.get("revision_reason"),
+                        " **It was due for re-examination (changed: %s).**" % ", ".join(hst["changed_at_revision"])
+                        if hst.get("changed_at_revision") else "", hst.get("text")))
     if not res["contests"]:
         L.append("None.")
     L.append("")
@@ -837,10 +899,24 @@ def report(res):
     L.append("Valid links by validation level: %s. A technical validation is not an author's confirmation, and "
              "neither is an independent review." % (", ".join("%s %d" % kv for kv in sorted(lv.items())) or "none"))
     L.append("")
-    if res["orphans"]:
-        L.append("Orphan validations (links that no longer exist; kept; a re-created link would be compared "
-                 "with its old record, debt D-orphan): %d: %s."
-                 % (len(res["orphans"]), ", ".join("`%s`" % o for o in res["orphans"])))
+    plain_orphans = [o for o in res["orphans"] if o not in res["orphan_holds"]]
+    if plain_orphans:
+        L.append("Orphan validations without a hold (links that no longer exist; kept; a re-created link would be "
+                 "compared with its old record, debt D-orphan): %d: %s."
+                 % (len(plain_orphans), ", ".join("`%s`" % o for o in plain_orphans)))
+        L.append("")
+    if res["orphan_holds"]:
+        L.append("**Orphaned holds (errors: the gap stays open until the link is restored or the hold is closed "
+                 "with close-hold): %d: %s.**" % (len(res["orphan_holds"]),
+                                                    ", ".join("`%s`" % o for o in res["orphan_holds"])))
+        L.append("")
+    if res["closed_holds"]:
+        L.append("Holds closed after their link disappeared (from the log):")
+        L.append("")
+        for e in res["closed_holds"]:
+            L.append("- `%s` (%s) closed %s by %s, reason %s%s: %s" % (
+                e["link"], e.get("hold", ""), e.get("time", ""), e.get("by", ""), e.get("close_reason", ""),
+                " (replaced by `%s`)" % e["replaced_by"] if e.get("replaced_by") else "", e.get("note", "")))
         L.append("")
     bad = sorted(k for k, st in states.items() if st != "valid")
     for k in bad:
@@ -890,6 +966,15 @@ def main():
     g.add_argument("--all-current", action="store_true",
                    help="every link in its current state: only for a first baseline (refused once any validation "
                         "or log entry exists)")
+    h = sub.add_parser("close-hold", help="close a hold whose link no longer exists (one per call, logged)")
+    h.add_argument("--config", required=True)
+    h.add_argument("--edge", required=True, help="the orphaned held link, consumer|type|target")
+    h.add_argument("--by", required=True)
+    h.add_argument("--reason", required=True, choices=CLOSE_REASONS,
+                   help="correction (the annotated edge was wrong), consumer-retired (the consumer is gone), "
+                        "replaced (the obligation moves to a current link held with the same debt code)")
+    h.add_argument("--replaced-by", default="", help="the current held link that carries the obligation (replaced)")
+    h.add_argument("--note", required=True, help="why, in at least 30 non-blank characters")
     k = sub.add_parser("contest", help="record a concern between statements (not a dependency)")
     k.add_argument("--config", required=True)
     k.add_argument("--id", required=True)
@@ -897,6 +982,8 @@ def main():
     k.add_argument("--between", required=True, help="comma-separated ids")
     k.add_argument("--text", required=True)
     k.add_argument("--by", required=True)
+    k.add_argument("--revise", default="", help="reason for revising an existing contestation (its previous "
+                                                "versions are kept in its history)")
     c = sub.add_parser("consumers", help="list the consumers of an id, transitively")
     c.add_argument("--config", required=True)
     c.add_argument("id")
@@ -932,7 +1019,7 @@ def main():
                 if not ref or not (os.path.isfile(ref) or os.path.isfile(os.path.join(base_dir, ref))):
                     sys.exit("refused: level review needs --review-ref naming an existing review file")
             if args.hold:
-                m = re.match(r"(D-[A-Za-z0-9-]+): (.*)$", args.hold, re.S)
+                m = HOLD_CODE_RE.match(args.hold)
                 codes = known_debt_codes(res["cfg"])
                 if not m or len(re.sub(r"\s", "", m.group(2))) < 20:
                     sys.exit("refused: a hold reason starts with a debt code and states the gap in at least 20 "
@@ -941,6 +1028,10 @@ def main():
                     sys.exit("refused: unknown debt code %s (known: %s)" % (m.group(1), ", ".join(sorted(codes))))
             if args.release_hold and (len(re.sub(r"\s", "", args.release_hold)) < 30 or len(args.edge or []) != 1):
                 sys.exit("refused: a hold is released one link at a time, with a reason of at least 30 characters")
+            if res["orphan_holds"] and not args.hold:
+                sys.exit("refused: %d held link(s) lost their link and stay open (%s); restore them, or close each "
+                         "with close-hold, before any validation other than --hold"
+                         % (len(res["orphan_holds"]), ", ".join(res["orphan_holds"])))
             keys = list(res["states"]) if args.all_current else args.edge
             today = datetime.date.today().isoformat()
             for k in keys:
@@ -970,16 +1061,66 @@ def main():
         with open(log_path, "a", encoding="utf-8") as fh:
             for e in entries:
                 fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+    if args.cmd == "close-hold":
+        vals = res["validations"]
+        log_path = res["cfg"].get("validation_log") or os.path.splitext(res["cfg"]["validations"])[0] + "-log.jsonl"
+        k = args.edge
+        if log_mismatches(vals, log_path):
+            sys.exit("refused: the validation log and file disagree or the log is malformed; fix that first")
+        if k in res["states"]:
+            sys.exit("refused: %s still exists; release its hold with validate --release-hold" % k)
+        if not vals.get(k, {}).get("hold"):
+            sys.exit("refused: %s is not an orphaned hold" % k)
+        if len(re.sub(r"\s", "", args.note)) < 30:
+            sys.exit("refused: the note must state why in at least 30 non-blank characters")
+        prev = vals[k]
+        code = HOLD_CODE_RE.match(prev["hold"])
+        if args.reason != "replaced" and args.replaced_by:
+            sys.exit("refused: --replaced-by goes with --reason replaced")
+        if args.reason == "consumer-retired" and k.split("|")[0] in nodes:
+            sys.exit("refused: the consumer %s is still a live statement" % k.split("|")[0])
+        if args.reason == "replaced":
+            r = args.replaced_by
+            rh = vals.get(r, {}).get("hold", "")
+            if r not in res["states"] or not rh or (code and not rh.startswith(code.group(1) + ":")):
+                sys.exit("refused: --replaced-by must name a current link already held with the same debt code "
+                         "(validate --hold it first)")
+        entry = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "action": "close-hold", "link": k,
+                 "by": args.by, "level": prev.get("level") or "technical", "close_reason": args.reason,
+                 "replaced_by": args.replaced_by, "note": args.note, "hold": prev["hold"], "previous": prev,
+                 "consumer_fp": prev.get("consumer_fp") or "", "target_fp": prev.get("target_fp") or ""}
+        del vals[k]
+        with open(res["cfg"]["validations"], "w", encoding="utf-8") as fh:
+            json.dump(vals, fh, indent=2, ensure_ascii=False, sort_keys=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        print("closed", k)
     if args.cmd == "contest":
         path = res["cfg"]["contestations"]
-        items = [c for c in load_json(path, []) if c["id"] != args.id]
+        items = load_json(path, [])
+        old = next((c for c in items if c["id"] == args.id), None)
+        if old is not None and len(re.sub(r"\s", "", args.revise)) < 20:
+            sys.exit("refused: %s exists; revise it with --revise and a reason of at least 20 non-blank "
+                     "characters (its previous version is kept)" % args.id)
+        if old is None and args.revise:
+            sys.exit("refused: nothing to revise, %s does not exist" % args.id)
         between = [b.strip() for b in args.between.split(",")]
         for b in between:
             if b not in nodes:
                 sys.exit("unknown id: " + b)
-        items.append({"id": args.id, "kind": args.kind, "between": between, "text": args.text, "raised_by": args.by,
-                      "date": datetime.date.today().isoformat(), "status": "open",
-                      "fps": {b: nodes[b]["fp"] for b in between}})
+        new = {"id": args.id, "kind": args.kind, "between": between, "text": args.text, "raised_by": args.by,
+               "date": datetime.date.today().isoformat(), "status": "open",
+               "fps": {b: nodes[b]["fp"] for b in between}}
+        if old is not None:
+            prior = {x: y for x, y in old.items() if x not in ("history", "changed")}
+            prior["revised_by"], prior["revised_on"], prior["revision_reason"] = (
+                args.by, datetime.datetime.now().isoformat(timespec="seconds"), args.revise)
+            prior["changed_at_revision"] = [b for b in old["between"]
+                                            if b not in nodes or old.get("fps", {}).get(b) != nodes[b]["fp"]]
+            new["history"] = old.get("history", []) + [prior]
+            items = [new if c["id"] == args.id else c for c in items]
+        else:
+            items.append(new)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(items, fh, indent=2, ensure_ascii=False)
         print("recorded", args.id)
