@@ -57,6 +57,8 @@ Every check corresponds to a defect actually found in this corpus:
 * a custom preamble macro that survived abstract expansion — only the paper's *own*
   macros are checked, so standard LaTeX in the abstract is not flagged;
 * tildes and `\cite` leaking into the Zenodo description;
+* claim-registry annotation text (`\claimnode`, `kind=`, `asserts=` ...) leaking into the
+  Zenodo description (the publisher also strips the annotations and refuses an ambiguous one);
 * a version branch that exists only on the local disk.
 
 ## Credentials
