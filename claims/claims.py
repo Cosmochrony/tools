@@ -89,9 +89,10 @@ Conventions:
     file and log), instead of erasing the gap silently.
     An interrupted write leaves the ledger ahead of its recorded head (gap-ledger-head-behind); it is recovered only
     by an explicit, logged record-ledger-head, never by a re-initialisation. A write interrupted mid-line leaves an
-    incomplete last line (gap-ledger-partial-tail): when it lies beyond the recorded head, the recovery is to
-    remove only that line, then rerun; when it is the recorded head line without its newline, only the newline is
-    added; when fewer complete entries remain than the recorded head, the ledger was cut and must be restored.
+    incomplete last line (gap-ledger-partial-tail): when that line is a complete entry chained onto the previous
+    one (at or beyond the recorded head), only the missing newline is added and the entry is kept; when it is not a
+    complete entry and lies beyond the recorded head, only that line is removed, then rerun; when fewer complete
+    entries remain than the recorded head, the ledger was cut and must be restored.
     A joint rollback of the ledger and the validation log is not detected, even when an ordinary git command
     causes it (git checkout -- ., git stash or git reset --hard on the directory that holds both), nor is a
     coordinated rewrite of both or of the git history. Commit the ledger and the log together after every
@@ -992,20 +993,30 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
             with open(lp, encoding="utf-8") as fh:
                 content = fh.read()
             if content and not content.endswith("\n"):
-                complete = len([ln for ln in content.split("\n")[:-1] if ln.strip()])
+                done = [ln for ln in content.split("\n")[:-1] if ln.strip()]
+                complete, tail = len(done), content.split("\n")[-1]
+                try:
+                    te = json.loads(tail)
+                except ValueError:
+                    te = None
+                # A complete entry that chains onto the previous line and lacks only its newline (an append
+                # interrupted just before the newline) is kept, wherever it lies (R10-1, R11-1).
+                chained = isinstance(te, dict) and te.get("action") in LEDGER_ACTIONS \
+                    and te.get("seq") == complete + 1 and te.get("prev") == (line_hash(done[-1]) if done else "")
                 lbad.append("partial tail")
-                if rec_head is None or complete >= rec_head[0]:
+                if chained and (rec_head is None or complete + 1 >= rec_head[0]):
+                    problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger's last line (entry "
+                                     "%d) is a complete, chained entry without its final newline: add only the "
+                                     "missing newline at the end of the file; do not remove that line%s"
+                                     % (complete + 1, "" if rec_head and complete + 1 == rec_head[0] else
+                                        "; then check it and record the head with record-ledger-head")))
+                elif rec_head is None or complete >= rec_head[0]:
                     problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger ends with an "
-                                     "incomplete line (no final newline) after entry %d: a write was interrupted "
-                                     "mid-line. The entries up to the recorded head are intact; remove only the "
-                                     "incomplete last line (the bytes after the last newline), then rerun, and record "
-                                     "the head with record-ledger-head if complete entries remain beyond it"
-                                     % complete))
-                elif complete == rec_head[0] - 1 and line_hash(content.split("\n")[-1]) == rec_head[1]:
-                    problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger's last line is the "
-                                     "recorded head (seq %d) without its final newline: add only the missing newline "
-                                     "at the end of the file; do not remove that line, it is an intact entry"
-                                     % rec_head[0]))
+                                     "incomplete line after entry %d that is not a complete chained entry: a write "
+                                     "was interrupted mid-line; remove only the incomplete last line (the bytes after "
+                                     "the last newline), then rerun; any other ledger error must be resolved first, "
+                                     "and complete entries beyond the recorded head are then recorded with "
+                                     "record-ledger-head" % complete))
                 else:
                     problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger ends with an "
                                      "incomplete line, and fewer complete entries (%d) than the recorded head (seq "
@@ -1483,9 +1494,10 @@ def main():
         led, lp = res["ledger"], res["cfg"].get("gap_ledger")
         if not lp or not os.path.exists(lp):
             sys.exit("refused: no gap ledger")
+        trunc = [p for p in res["problems"] if p[1] == "gap-ledger-truncated"]
         partial = [p for p in res["problems"] if p[1] == "gap-ledger-partial-tail"]
-        if partial:
-            sys.exit("refused: " + partial[0][3])
+        if trunc or partial:
+            sys.exit("refused: " + (trunc or partial)[0][3])
         if any(p[1] in ("gap-ledger-inconsistent", "gap-ledger-truncated") for p in res["problems"]):
             sys.exit("refused: the ledger is inconsistent or does not contain the recorded head; restore the exact "
                      "file first")
