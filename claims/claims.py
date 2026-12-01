@@ -84,10 +84,14 @@ Conventions:
     recovery is accepted. A head entry needs seq >= 1 and a 16-hex head, or it is a malformed log entry. Detection
     is not reconstruction: observations that were never committed to version control cannot be recovered from git;
     the exact file must be restored from a backup, or their loss stays an open error. The pilot has no procedure
-    to accept an irrecoverable loss: the error then blocks every further write instead of erasing the gap silently.
+    to accept an irrecoverable loss: the ledger error then stays open and blocks every further ledger append,
+    acknowledgement and head recovery (it does not block validate or close-hold, which write only the validation
+    file and log), instead of erasing the gap silently.
     An interrupted write leaves the ledger ahead of its recorded head (gap-ledger-head-behind); it is recovered only
     by an explicit, logged record-ledger-head, never by a re-initialisation. A write interrupted mid-line leaves an
-    incomplete last line (gap-ledger-partial-tail); the recovery is to remove only that line, then rerun.
+    incomplete last line (gap-ledger-partial-tail): when it lies beyond the recorded head, the recovery is to
+    remove only that line, then rerun; when it is the recorded head line without its newline, only the newline is
+    added; when fewer complete entries remain than the recorded head, the ledger was cut and must be restored.
     A joint rollback of the ledger and the validation log is not detected, even when an ordinary git command
     causes it (git checkout -- ., git stash or git reset --hard on the directory that holds both), nor is a
     coordinated rewrite of both or of the git history. Commit the ledger and the log together after every
@@ -675,13 +679,13 @@ def impact(nodes, validations):
 FIELDS = ("consumer_fp", "target_fp", "level", "hold", "review_ref")
 LOG_ACTIONS = {"validate", "hold", "release-hold", "import-level", "checkpoint", "migrate-fp", "close-hold"}
 HEAD_ACTION = "ledger-head"
-HEAD_RE = re.compile(r"[0-9a-f]{16}$")
+HEAD_RE = re.compile(r"[0-9a-f]{16}")
 
 
 def valid_head_entry(e):
     """A ledger-head entry of the validation log is well formed only with seq >= 1 and a 16-hex head (R9-4)."""
     return isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool) and e["seq"] >= 1 \
-        and isinstance(e.get("head"), str) and bool(HEAD_RE.match(e["head"]))
+        and isinstance(e.get("head"), str) and bool(HEAD_RE.fullmatch(e["head"]))
 
 
 def replay_log(path):
@@ -997,11 +1001,16 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
                                      "incomplete last line (the bytes after the last newline), then rerun, and record "
                                      "the head with record-ledger-head if complete entries remain beyond it"
                                      % complete))
+                elif complete == rec_head[0] - 1 and line_hash(content.split("\n")[-1]) == rec_head[1]:
+                    problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger's last line is the "
+                                     "recorded head (seq %d) without its final newline: add only the missing newline "
+                                     "at the end of the file; do not remove that line, it is an intact entry"
+                                     % rec_head[0]))
                 else:
                     problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger ends with an "
                                      "incomplete line, and fewer complete entries (%d) than the recorded head (seq "
-                                     "%d): the ledger was cut, not only interrupted; restore the exact file"
-                                     % (complete, rec_head[0])))
+                                     "%d): the ledger was cut, not only interrupted; do not trim it, restore the exact "
+                                     "file" % (complete, rec_head[0])))
             if rec_head is None:
                 if hashes:
                     lbad.append("head unrecorded")
@@ -1474,10 +1483,9 @@ def main():
         led, lp = res["ledger"], res["cfg"].get("gap_ledger")
         if not lp or not os.path.exists(lp):
             sys.exit("refused: no gap ledger")
-        if any(p[1] == "gap-ledger-partial-tail" for p in res["problems"]):
-            sys.exit("refused: the ledger ends with an incomplete line; remove only that last incomplete line (the "
-                     "bytes after the last newline), rerun build, then record the head if complete entries remain "
-                     "beyond it")
+        partial = [p for p in res["problems"] if p[1] == "gap-ledger-partial-tail"]
+        if partial:
+            sys.exit("refused: " + partial[0][3])
         if any(p[1] in ("gap-ledger-inconsistent", "gap-ledger-truncated") for p in res["problems"]):
             sys.exit("refused: the ledger is inconsistent or does not contain the recorded head; restore the exact "
                      "file first")
