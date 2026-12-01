@@ -79,12 +79,20 @@ Conventions:
     The gap ledger's head (seq and hash of its last line) is recorded in the validation log after every append
     (observation or acknowledgement), so a ledger that is emptied, cut, replaced or reverted is an error
     (gap-ledger-truncated), a missing ledger is never re-created once a head is recorded, and a configuration
-    without gap_ledger is an error while validations or a log exist. Detection is not reconstruction: observations
-    that were never committed to version control cannot be recovered from git; the exact file must be restored
-    from a backup, or their loss stays an open error. An interrupted write leaves the ledger ahead of its recorded
-    head (gap-ledger-head-behind); it is recovered only by an explicit, logged record-ledger-head, never by a
-    re-initialisation. A coordinated rollback or rewrite of both the ledger and the validation log (or of the git
-    history) is not detectable.
+    without gap_ledger is an error while validations or a log exist. While the validation log is missing, malformed
+    or disagrees with the validation file (validation-log-*), nothing is appended to the ledger or the log and no
+    recovery is accepted. A head entry needs seq >= 1 and a 16-hex head, or it is a malformed log entry. Detection
+    is not reconstruction: observations that were never committed to version control cannot be recovered from git;
+    the exact file must be restored from a backup, or their loss stays an open error. The pilot has no procedure
+    to accept an irrecoverable loss: the error then blocks every further write instead of erasing the gap silently.
+    An interrupted write leaves the ledger ahead of its recorded head (gap-ledger-head-behind); it is recovered only
+    by an explicit, logged record-ledger-head, never by a re-initialisation. A write interrupted mid-line leaves an
+    incomplete last line (gap-ledger-partial-tail); the recovery is to remove only that line, then rerun.
+    A joint rollback of the ledger and the validation log is not detected, even when an ordinary git command
+    causes it (git checkout -- ., git stash or git reset --hard on the directory that holds both), nor is a
+    coordinated rewrite of both or of the git history. Commit the ledger and the log together after every
+    operation that changes them (build, acknowledge, validate, close-hold, record-ledger-head): uncommitted
+    observations can be lost.
     The reason of omits=*[...] is self-declared: the tool records it and does not judge it.
   - Known limits: the cites check is lexical (any \\ref, \\cite, "Section", "above" counts as a reference, even one
     pointing elsewhere), and markup that does not change the normalised text (e.g. <del>) does not change a
@@ -667,6 +675,13 @@ def impact(nodes, validations):
 FIELDS = ("consumer_fp", "target_fp", "level", "hold", "review_ref")
 LOG_ACTIONS = {"validate", "hold", "release-hold", "import-level", "checkpoint", "migrate-fp", "close-hold"}
 HEAD_ACTION = "ledger-head"
+HEAD_RE = re.compile(r"[0-9a-f]{16}$")
+
+
+def valid_head_entry(e):
+    """A ledger-head entry of the validation log is well formed only with seq >= 1 and a 16-hex head (R9-4)."""
+    return isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool) and e["seq"] >= 1 \
+        and isinstance(e.get("head"), str) and bool(HEAD_RE.match(e["head"]))
 
 
 def replay_log(path):
@@ -684,7 +699,7 @@ def replay_log(path):
             except ValueError:
                 e = None
             if isinstance(e, dict) and e.get("action") == HEAD_ACTION:
-                if not (isinstance(e.get("seq"), int) and isinstance(e.get("head"), str)):
+                if not valid_head_entry(e):
                     state.setdefault("<malformed log entries>", {"malformed": 0})["malformed"] += 1
                 continue
             ok = isinstance(e, dict) and isinstance(e.get("link"), str) and e["link"].count("|") == 2 \
@@ -881,8 +896,8 @@ def recorded_head(log_path):
                     e = json.loads(ln)
                 except ValueError:
                     continue
-                if isinstance(e, dict) and e.get("action") == HEAD_ACTION and isinstance(e.get("seq"), int):
-                    head = (e["seq"], e.get("head"))
+                if isinstance(e, dict) and e.get("action") == HEAD_ACTION and valid_head_entry(e):
+                    head = (e["seq"], e["head"])
     return head
 
 
@@ -970,6 +985,23 @@ def run(cfg_path, root_override=None, validations_override=None, stub_mode="pinn
             for why in lbad:
                 problems.append(("ERROR", "gap-ledger-inconsistent", "ledger", why))
             hashes = ledger_hashes(lp)
+            with open(lp, encoding="utf-8") as fh:
+                content = fh.read()
+            if content and not content.endswith("\n"):
+                complete = len([ln for ln in content.split("\n")[:-1] if ln.strip()])
+                lbad.append("partial tail")
+                if rec_head is None or complete >= rec_head[0]:
+                    problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger ends with an "
+                                     "incomplete line (no final newline) after entry %d: a write was interrupted "
+                                     "mid-line. The entries up to the recorded head are intact; remove only the "
+                                     "incomplete last line (the bytes after the last newline), then rerun, and record "
+                                     "the head with record-ledger-head if complete entries remain beyond it"
+                                     % complete))
+                else:
+                    problems.append(("ERROR", "gap-ledger-partial-tail", "ledger", "the ledger ends with an "
+                                     "incomplete line, and fewer complete entries (%d) than the recorded head (seq "
+                                     "%d): the ledger was cut, not only interrupted; restore the exact file"
+                                     % (complete, rec_head[0])))
             if rec_head is None:
                 if hashes:
                     lbad.append("head unrecorded")
@@ -1264,9 +1296,17 @@ def main():
         open(lp, "w").close()
     res = run(args.config)
     nodes = res["nodes"]
+    # A validation log that is missing, malformed or disagrees with the validation file blocks every write to the
+    # log and to the gap ledger, and every recovery (R9-3, R9-6).
+    log_errs = [p for p in res["problems"] if p[1].startswith("validation-log-")]
+    if log_errs and args.cmd in ("validate", "close-hold", "acknowledge", "record-ledger-head"):
+        sys.exit("refused: the validation log is inconsistent (%d problems: %s); restore it first, nothing is written"
+                 % (len(log_errs), ", ".join(sorted({p[1] for p in log_errs}))))
     if args.cmd == "build":
         led = res["ledger"]
-        if led["configured"] and led["ok"] and led["new"]:
+        if led["configured"] and led["new"] and log_errs:
+            print("gap ledger: nothing appended, the validation log is inconsistent (%d problems)" % len(log_errs))
+        if led["configured"] and led["ok"] and led["new"] and not log_errs:
             seq, head = append_ledger(res["cfg"]["gap_ledger"], led["last"], led["new"],
                                       datetime.datetime.now().isoformat(timespec="seconds"))
             record_head(log_path_of(res["cfg"]), seq, head, "build", "observe")
@@ -1434,6 +1474,10 @@ def main():
         led, lp = res["ledger"], res["cfg"].get("gap_ledger")
         if not lp or not os.path.exists(lp):
             sys.exit("refused: no gap ledger")
+        if any(p[1] == "gap-ledger-partial-tail" for p in res["problems"]):
+            sys.exit("refused: the ledger ends with an incomplete line; remove only that last incomplete line (the "
+                     "bytes after the last newline), rerun build, then record the head if complete entries remain "
+                     "beyond it")
         if any(p[1] in ("gap-ledger-inconsistent", "gap-ledger-truncated") for p in res["problems"]):
             sys.exit("refused: the ledger is inconsistent or does not contain the recorded head; restore the exact "
                      "file first")
