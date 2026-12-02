@@ -345,8 +345,11 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from zenodo_publish import (
+            ClaimAnnotationError,
             extract_abstract,
+            extract_keywords,
             extract_macros,
+            extract_title,
             expand_macros,
             resolve_inputs,
         )
@@ -360,6 +363,13 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
         doc = body.find(r"\begin{document}")
         if doc >= 0:
             body = body[:doc] + expand_macros(body[doc:], macros)
+        for extract in (lambda: extract_title(body, macros), lambda: extract_keywords(body)):
+            try:
+                extract()
+            except ClaimAnnotationError as exc:
+                problems.append(str(exc))
+            except Exception:  # noqa: BLE001
+                pass  # a missing title or keyword list is the publisher's to report
         abstract = extract_abstract(body)
 
         if "~" in abstract:

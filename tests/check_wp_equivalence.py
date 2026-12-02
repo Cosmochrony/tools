@@ -36,7 +36,10 @@ def load_publisher(path: Path, name: str):
 def extract_fields(zp, paper_dir: Path) -> dict:
     config = json.loads((paper_dir / "zenodo.json").read_text(encoding="utf-8"))
     tex_path = zp.find_main_tex(paper_dir, config)
-    raw = zp.resolve_inputs(tex_path.read_text(encoding="utf-8"), tex_path.parent)
+    args = (tex_path.read_text(encoding="utf-8"), tex_path.parent)
+    if zp.resolve_inputs.__code__.co_argcount > 2:  # older publishers do not take the file name
+        args += (tex_path,)
+    raw = zp.resolve_inputs(*args)
     macros = zp.extract_macros(raw)
     if macros:
         doc_start = raw.find(r"\begin{document}")

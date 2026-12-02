@@ -341,11 +341,12 @@ def resolve_inputs(tex: str, base_dir: Path, source: Path | None = None) -> str:
 # both as no-ops (\providecommand{\claimnode}[2]{}), so they typeset nothing, but their fields (kind=, asserts=,
 # statement=...) would otherwise reach the Zenodo title, abstract or keywords. The stripper below removes what LaTeX
 # consumes, and raises ClaimAnnotationError when the extent or the fields are not those of a well-formed annotation.
-# Not detected: a missing brace compensated by a later stray one, when the prose in between can pass for the value of
-# a free-text field (statement, domain, reason, or a bracketed reason). Not interpreted: catcode changes, verbatim and
-# comment environments, \iffalse.
+# Not detected: a closing brace typed too late (or missing and compensated by a later stray one), when the prose in
+# between can pass for the value of a free-text field (statement, domain, reason, or a bracketed reason). LaTeX drops
+# the same prose whenever the source compiles. Not interpreted: catcode changes, verbatim and comment environments,
+# \iffalse. No other macro may have a name that starts with \claimnode or \claimretired.
 
-_CLAIM_MACRO_RE = re.compile(r"\\claim(?:node|retired)(?![A-Za-z])")
+_CLAIM_MACRO_RE = re.compile(r"\\claim(?:node|retired)")
 # The macro name as the object of a definition: \providecommand{\claimnode}[2]{}, \newcommand*\claimnode, \def...
 _CLAIM_DEFINITION_PREFIX_RE = re.compile(
     r"(?:\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand)\*?\s*\{?|\\[gex]?def|\\let)\s*$"
@@ -359,13 +360,17 @@ _CLAIM_VOCABULARY = (
     "|open|translation|attribution|derived|conditional|postulated|supplied|posited|matched|interpretive|attributed"
     "|withdrawn"
 )
+_NODE_KEY = "(?:" + "|".join(_CLAIM_KEYS).replace("_", "_?") + ")"
 _ANY_KEY = "(?:" + "|".join(_CLAIM_KEYS + _CLAIM_RETIRED_KEYS).replace("_", "_?") + ")"
-# Text that must never appear in a Zenodo field. `key=` with no space before the sign is always refused. With a space
-# ("statement = open" is ordinary prose) the value must look like an annotation's, or two fields must follow each
-# other. Residual false positives (`$sentences=3$`, "kind = open") are refused: reword the field; there is no override.
+# Text that must never appear in a Zenodo field. `key=` with no space before the sign is always refused, except that
+# by= and reason= must start a word and have a word as value (`ax+by=c` is mathematics, "reason=1" is prose). With a
+# space ("statement = open" is ordinary prose) the value must look like an annotation's, or two fields must follow
+# each other. Residual false positives (`$sentences=3$`, "kind = open", "ax + by=const") are refused: reword the
+# field; there is no override.
 CLAIM_LEAK_RE = re.compile(
     r"claimnode|claimretired"
-    rf"|\b{_ANY_KEY}="
+    rf"|\b{_NODE_KEY}="
+    r"|(?:^|[\s;,{(])(?:by|reason)=[A-Za-z][\w.-]{2,}"
     rf"|\b(?:kind|asserts)\s*=\s*(?:{_CLAIM_VOCABULARY})\b"
     rf"|\b(?:{'|'.join(_CLAIM_EDGE_KEYS).replace('_', '_?')}|omits|by)\s*=\s*(?:[A-Za-z][\w-]*\.\w|\*\s*\[)"
     rf"|\b{_ANY_KEY}\s*=[^;=]*;\s*{_ANY_KEY}\s*="
@@ -518,7 +523,12 @@ def _is_annotation(tex: str, m: re.Match, source: str) -> bool:
         if tex[m.end():].lstrip().startswith("{"):
             raise _claim_error("escaped backslash before a claim annotation", tex, pos, source)
         return False
-    return not _CLAIM_DEFINITION_PREFIX_RE.search(tex[max(0, pos - 40):pos])
+    if _CLAIM_DEFINITION_PREFIX_RE.search(tex[max(0, pos - 40):pos]):
+        return False
+    if tex[m.end():m.end() + 1].isalpha():
+        # `\claimnodewp.x}{..}`: the first brace is missing, and LaTeX reads another (undefined) macro.
+        raise _claim_error("claim macro name followed by a letter (missing brace)", tex, pos, source)
+    return True
 
 
 def _skip_between_arguments(tex: str, i: int, start: int, source: str) -> int:
@@ -543,6 +553,19 @@ def _skip_between_arguments(tex: str, i: int, start: int, source: str) -> int:
     return i
 
 
+def _split_top(value: str) -> list[str]:
+    """Mirror of claims.split_top: split on commas outside square brackets, which may be nested."""
+    out, depth, cur = [], 0, ""
+    for c in value:
+        depth += (c == "[") - (c == "]")
+        if c == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += c
+    return [x.strip() for x in out + [cur] if x.strip()]
+
+
 def _check_fields(tex: str, m: re.Match, ident: str, body: str, source: str) -> None:
     """Raise unless the two arguments read as claims.py fields. It catches a missing brace that swallowed prose."""
     def bad(why):
@@ -563,7 +586,7 @@ def _check_fields(tex: str, m: re.Match, ident: str, body: str, source: str) -> 
         elif key == "sentences":
             ok = re.fullmatch(r"\d+", value)
         elif key in _CLAIM_EDGE_KEYS + ("omits", "by"):
-            ok = re.fullmatch(r"\s*(?:[^\s\[\],;]+\s*(?:\[[^\]]*\])?\s*(?:,\s*|$))*", value)
+            ok = all(re.fullmatch(r"[^\s\[\];]+\s*(?:\[.*\])?", item, re.S) for item in _split_top(value))
         else:
             ok = True
         if not ok:
@@ -602,15 +625,17 @@ def strip_claim_annotations(tex: str, source: str = "source") -> str:
       are left untouched; LaTeX ignores the latter and the downstream cleaners drop comments.
     * Anything malformed or ambiguous raises ClaimAnnotationError; see the limits stated above.
     """
-    spans = []
+    spans, commented = [], False
     for m in _CLAIM_MACRO_RE.finditer(tex):
+        commented = commented or _in_comment(tex, m.start())
         if spans and m.start() < spans[-1][1]:
             raise _claim_error("claim macro inside a claim annotation", tex, m.start(), source)
         if _is_annotation(tex, m, source):
             spans.append((m.start(), _annotation_end(tex, m, source)))
+    if spans or commented:
+        _check_balance(tex, source)
     if not spans:
         return tex
-    _check_balance(tex, source)
 
     res, kept = "", 0
     n = 0

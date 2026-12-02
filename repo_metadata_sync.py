@@ -80,36 +80,24 @@ def collect_paper_dirs() -> list[Path]:
 
 
 def paper_metadata(paper_dir: Path) -> tuple[str | None, list[str], str]:
-    """Return (homepage, topics, note). Raises zp.ClaimAnnotationError when claim annotations are malformed or leak."""
+    """Return (homepage, topics, note). Raises when the title, abstract or keywords cannot be extracted, whatever the
+    cause: nothing may then be written for the repository. A paper without any keyword has no topics, not an error."""
     cfg_path = paper_dir / "zenodo.json"
     if not cfg_path.exists():
         return None, [], "no zenodo.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     homepage = cfg.get("web_url") or None
 
-    keywords: list[str] = []
-    try:
-        tex_path = zp.find_main_tex(paper_dir, cfg)
-        raw = zp.resolve_inputs(tex_path.read_text(encoding="utf-8"), tex_path.parent, tex_path)
-        macros = zp.extract_macros(raw)
-        if macros:
-            doc_start = raw.find(r"\begin{document}")
-            if doc_start >= 0:
-                raw = raw[:doc_start] + zp.expand_macros(raw[doc_start:], macros)
-        keywords = zp.extract_keywords(raw)
-        # A paper whose title or abstract leaks annotation text is refused as the publisher refuses it; one that has
-        # no title or abstract to extract is not this tool's concern.
-        for extract in (lambda: zp.extract_title(raw, macros), lambda: zp.extract_abstract(raw)):
-            try:
-                extract()
-            except zp.ClaimAnnotationError:
-                raise
-            except Exception:  # noqa: BLE001
-                pass
-    except zp.ClaimAnnotationError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        return homepage, [], f"keyword extraction failed: {exc}"
+    tex_path = zp.find_main_tex(paper_dir, cfg)
+    raw = zp.resolve_inputs(tex_path.read_text(encoding="utf-8"), tex_path.parent, tex_path)
+    macros = zp.extract_macros(raw)
+    if macros:
+        doc_start = raw.find(r"\begin{document}")
+        if doc_start >= 0:
+            raw = raw[:doc_start] + zp.expand_macros(raw[doc_start:], macros)
+    zp.extract_title(raw, macros)
+    zp.extract_abstract(raw)
+    keywords = zp.extract_keywords(raw)
 
     topics, seen = [], set()
     for kw in keywords:
@@ -145,7 +133,9 @@ def main() -> None:
     if not args.dry_run and not token:
         sys.exit("GH_TOKEN required to apply (or use --dry-run)")
 
-    problems, refused = [], []
+    # Every checkout is read before anything is written: several may share a repository, and one refusal among them
+    # must stop the writes to it.
+    problems, read, refused = [], [], []
     for paper_dir in collect_paper_dirs():
         repo = git_remote_repo(paper_dir)
         if not repo or repo in SKIP_REPOS:
@@ -154,11 +144,14 @@ def main() -> None:
             continue
         rel = paper_dir.relative_to(REPO_ROOT)
         try:
-            homepage, topics, note = paper_metadata(paper_dir)
-        except zp.ClaimAnnotationError as exc:
-            # Nothing is written for this paper, homepage included; the others are still processed.
-            print(f"{repo:38} REFUSED: {exc}")
-            refused.append((repo, str(rel), str(exc)))
+            read.append((repo, rel, *paper_metadata(paper_dir)))
+        except Exception as exc:  # noqa: BLE001
+            refused.append((repo, str(rel), f"{type(exc).__name__}: {exc}"))
+    refused_repos = {repo for repo, _, _ in refused}
+
+    for repo, rel, homepage, topics, note in read:
+        if repo in refused_repos:
+            print(f"{repo:38} NOT WRITTEN ({rel}): another checkout of this repository was refused")
             continue
         flag = ""
         if not homepage:
@@ -184,7 +177,7 @@ def main() -> None:
         for repo, rel, why in problems:
             print(f"  {repo} ({rel}): {why}")
     if refused:
-        print("\n=== Refused (claim annotations; nothing written) ===")
+        print("\n=== Refused (extraction failed; nothing written to these repositories) ===")
         for repo, rel, why in refused:
             print(f"  {repo} ({rel}): {why}")
         sys.exit(1)

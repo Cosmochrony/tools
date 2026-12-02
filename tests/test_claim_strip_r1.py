@@ -208,7 +208,7 @@ class RegressionCallers(unittest.TestCase):
         good = root / "good"
         written, out, code = self.run_sync([bad, good])
         self.assertEqual([w[0] for w in written], ["good"])
-        self.assertIn("REFUSED", out)
+        self.assertIn("Refused", out)
         self.assertEqual(code, 1)
         self.assertEqual(self.run_sync([bad, good], "--dry-run")[2], 1)
 
@@ -230,13 +230,9 @@ class CoverageCallers(unittest.TestCase):
         written, _, code = run([make_paper(document())])
         self.assertEqual(written, [("paper", "https://example.org/p", ["one", "two"])])
         self.assertEqual(code, 0)
-        # A paper whose keywords cannot be extracted still gets its homepage, as before.
-        written, out, code = run([make_paper("\\keywords{broken\n")])
-        self.assertEqual((written[0][1:], code), (("https://example.org/p", []), 0))
-        self.assertIn("keyword extraction failed", out)
-        # No title and no abstract: the topics are still written.
-        written, _, code = run([make_paper("\\keywords{one, two}\n")])
-        self.assertEqual((written[0][2], code), (["one", "two"], 0))
+        # No keyword at all is not a failure: the homepage is written, as before.
+        written, _, code = run([make_paper(document().replace("\\keywords{one, two}\n", ""))])
+        self.assertEqual((written, code), ([("paper", "https://example.org/p", [])], 0))
 
     def publish(self, tex, *argv):
         paper = make_paper(tex)
