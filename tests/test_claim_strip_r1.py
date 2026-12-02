@@ -35,7 +35,7 @@ def abstract_of(body: str) -> str:
 
 
 def make_paper(tex: str, root: Path | None = None) -> Path:
-    paper = (root or Path(tempfile.mkdtemp())) / "paper"
+    paper = (root or Path(tempfile.mkdtemp()).resolve()) / "paper"
     (paper / "tex").mkdir(parents=True)
     (paper / "out").mkdir()
     (paper / "out" / "Main.log").write_text("stub log without any problem\n", encoding="utf-8")
@@ -165,7 +165,7 @@ class RegressionMinor(unittest.TestCase):
         self.assertEqual(strip("stra\\ss\\claimnode{a}{kind=open}\\claimnode{b}{kind=open} e"), "stra\\ss{} e")
 
     def test_m6_error_names_the_file_and_its_line(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         (root / "deep.tex").write_text("\n" * 9 + "\\claimnode{a}{kind=result\n", encoding="utf-8")
         with self.assertRaisesRegex(Refused, r"deep\.tex, line 10:"):
             zp.resolve_inputs("\\input{deep}\n", root)
@@ -201,7 +201,7 @@ class RegressionCallers(unittest.TestCase):
         return written, out.getvalue(), code
 
     def test_sync_writes_nothing_for_a_malformed_paper(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         bad, good = make_paper(MALFORMED, root), None
         good = make_paper(document(), root / "other")
         (root / "other" / "paper").rename(root / "good")
@@ -270,7 +270,7 @@ class CoverageCallers(unittest.TestCase):
         self.assertEqual(clean["info"]["abstract_chars"], len("One.\nTwo."))
 
     def test_predeposit_loads_the_publisher_next_to_it(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         paper = make_paper(document(), root)
         for name in ("tools", "tools-wt"):
             (root / name).mkdir()
