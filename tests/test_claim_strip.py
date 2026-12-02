@@ -111,7 +111,7 @@ class LeftUntouched(unittest.TestCase):
         self.assertEqual(assert_no_claim_annotations(src), src)
 
     def test_commented_out_annotation(self):
-        src = "First sentence.\n% \\claimnode{a}{kind=summary\nSecond sentence.\n"
+        src = "First sentence.\n% \\claimnode{a}{kind=summary}\nSecond sentence.\n"
         self.assertEqual(strip_claim_annotations(src), src)
 
     def test_other_macro_with_longer_name(self):

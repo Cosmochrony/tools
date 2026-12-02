@@ -317,100 +317,111 @@ def clean_for_text(text: str) -> str:
     return text.strip()
 
 
-def resolve_inputs(tex: str, base_dir: Path) -> str:
-    """Recursively resolve \\input{} includes."""
+def resolve_inputs(tex: str, base_dir: Path, source: Path | None = None) -> str:
+    """Recursively resolve \\input{} includes. `source` is the file holding `tex`; it only names it in errors."""
+    where = str(source) if source else f"the main file in {base_dir}"
+    # Claim annotations (tools/claims) typeset nothing; drop them so their fields never reach a Zenodo field. Each
+    # file is stripped before its \input are expanded, so that an error gives its own name and line number.
+    tex = strip_claim_annotations(tex, where)
+
     def _replace(m):
         name = m.group(1).strip()
         if not name.endswith(".tex"):
             name += ".tex"
         p = base_dir / name
         if p.exists():
-            return resolve_inputs(p.read_text(encoding="utf-8"), p.parent)
+            return resolve_inputs(p.read_text(encoding="utf-8"), p.parent, p)
         return ""
-    tex = re.sub(r"\\input\{([^}]+)\}", _replace, tex)
-    # Claim annotations (tools/claims) typeset nothing; drop them so their fields never reach a Zenodo field.
-    return assert_no_claim_annotations(strip_claim_annotations(tex))
+    return assert_no_claim_annotations(re.sub(r"\\input\{([^}]+)\}", _replace, tex), where)
 
 
 # ── Claim-registry annotations ─────────────────────────────────────────────────
 #
 # tools/claims reads \claimnode{<id>}{<fields>} and \claimretired{<id>}{<fields>} from the sources. Papers define
 # both as no-ops (\providecommand{\claimnode}[2]{}), so they typeset nothing, but their fields (kind=, asserts=,
-# statement=...) would otherwise reach the Zenodo title, abstract or keywords. The stripper below removes exactly
-# what LaTeX consumes, and refuses (ClaimAnnotationError) whenever it cannot be sure of the extent: unbalanced
-# braces, a missing argument, a paragraph break between the arguments, or a second argument whose end the claims
-# parser (claims.py: TEX_RE + read_braced, which counts every brace, escaped or not) would place elsewhere.
+# statement=...) would otherwise reach the Zenodo title, abstract or keywords. The stripper below removes what LaTeX
+# consumes, and raises ClaimAnnotationError when the extent or the fields are not those of a well-formed annotation.
+# Not detected: a missing brace compensated by a later stray one, when the prose in between can pass for the value of
+# a free-text field (statement, domain, reason, or a bracketed reason). Not interpreted: catcode changes, verbatim and
+# comment environments, \iffalse.
 
-_CLAIM_MACRO_RE = re.compile(r"\\claim(?:node|retired)(?![A-Za-z@])")
+_CLAIM_MACRO_RE = re.compile(r"\\claim(?:node|retired)(?![A-Za-z])")
 # The macro name as the object of a definition: \providecommand{\claimnode}[2]{}, \newcommand*\claimnode, \def...
 _CLAIM_DEFINITION_PREFIX_RE = re.compile(
     r"(?:\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand)\*?\s*\{?|\\[gex]?def|\\let)\s*$"
 )
-# Strings that must never appear in a Zenodo field: the macro names and the annotation field keys.
-CLAIM_LEAK_RE = re.compile(r"claimnode|claimretired|\b(?:kind|asserts|statement|sentences|summarises)\s*=")
+# Field keys accepted by claims.py (KEYS, and by/reason for \claimretired), mirrored here.
+_CLAIM_EDGE_KEYS = ("uses", "assumes", "identifies", "normalises", "summarises", "translates", "limited_by", "cites")
+_CLAIM_KEYS = ("kind", "asserts", "statement", "domain", "sentences", "omits") + _CLAIM_EDGE_KEYS
+_CLAIM_RETIRED_KEYS = ("by", "reason")
+_CLAIM_VOCABULARY = (
+    "result|postulate|hypothesis|closure|posit|matching|identification|definition|convention|interpretation|summary"
+    "|open|translation|attribution|derived|conditional|postulated|supplied|posited|matched|interpretive|attributed"
+    "|withdrawn"
+)
+_ANY_KEY = "(?:" + "|".join(_CLAIM_KEYS + _CLAIM_RETIRED_KEYS).replace("_", "_?") + ")"
+# Text that must never appear in a Zenodo field. `key=` with no space before the sign is always refused. With a space
+# ("statement = open" is ordinary prose) the value must look like an annotation's, or two fields must follow each
+# other. Residual false positives (`$sentences=3$`, "kind = open") are refused: reword the field; there is no override.
+CLAIM_LEAK_RE = re.compile(
+    r"claimnode|claimretired"
+    rf"|\b{_ANY_KEY}="
+    rf"|\b(?:kind|asserts)\s*=\s*(?:{_CLAIM_VOCABULARY})\b"
+    rf"|\b(?:{'|'.join(_CLAIM_EDGE_KEYS).replace('_', '_?')}|omits|by)\s*=\s*(?:[A-Za-z][\w-]*\.\w|\*\s*\[)"
+    rf"|\b{_ANY_KEY}\s*=[^;=]*;\s*{_ANY_KEY}\s*="
+)
 
 
 class ClaimAnnotationError(ValueError):
-    """A claim annotation whose extent cannot be determined safely."""
+    """A malformed or ambiguous claim annotation, or annotation text in an extracted field."""
 
 
-def _claim_context(tex: str, pos: int) -> str:
+def _claim_error(reason: str, tex: str, pos: int, source: str) -> ClaimAnnotationError:
     line = tex.count("\n", 0, pos) + 1
-    return f"line {line} of the resolved source: {tex[pos:pos + 60]!r}"
+    return ClaimAnnotationError(f"{source}, line {line}: {reason}: {tex[pos:pos + 60]!r}")
 
 
-def _in_comment(tex: str, pos: int) -> bool:
-    """True when pos lies after an unescaped '%' on its own line."""
-    i = tex.rfind("\n", 0, pos) + 1
-    while i < pos:
-        if tex[i] == "\\":
-            i += 2
-            continue
-        if tex[i] == "%":
-            return True
-        i += 1
-    return False
+def refuse_claim_leak(field: str, value: str) -> None:
+    """Raise when annotation text reached an extracted field; called by every extraction function."""
+    m = CLAIM_LEAK_RE.search(value)
+    if m:
+        raise ClaimAnnotationError(f"claim-annotation text in the extracted {field}: {m.group(0)!r}")
 
 
-def _is_claim_definition(tex: str, pos: int) -> bool:
-    return bool(_CLAIM_DEFINITION_PREFIX_RE.search(tex[max(0, pos - 40):pos]))
+# Commands whose argument is read verbatim, so that '%' and braces in it are ordinary characters.
+_VERB_RE = re.compile(r"\\(?:verb\*?|lstinline(?:\[[^\]\n]*\])?)(?=[^A-Za-z\s])")
+_URL_RE = re.compile(r"\\(?:url|path|nolinkurl|href)\s*(?=\{)")
 
 
-def _skip_between_arguments(tex: str, i: int, start: int) -> int:
-    """Skip what TeX skips before an undelimited argument: blanks, one newline, and % comments."""
-    newlines = 0
-    while i < len(tex):
-        c = tex[i]
-        if c in " \t\r":
-            i += 1
-        elif c == "\n":
-            newlines += 1
-            if newlines > 1:  # a blank line is \par, which would itself become the argument
-                raise ClaimAnnotationError("paragraph break inside a claim annotation at " + _claim_context(tex, start))
-            i += 1
-        elif c == "%":
-            nl = tex.find("\n", i)
-            if nl < 0:
-                return len(tex)
-            i, newlines = nl + 1, 0
-        else:
-            return i
-    return i
+def _verbatim_end(tex: str, i: int) -> int | None:
+    """End of the verbatim argument of the command starting at tex[i], or None (not one, or not closed on its line)."""
+    eol = tex.find("\n", i)
+    eol = len(tex) if eol < 0 else eol
+    m = _URL_RE.match(tex, i)
+    if not m:
+        m = _VERB_RE.match(tex, i)
+        if not m:
+            return None
+        if tex[m.end()] != "{":
+            end = tex.find(tex[m.end()], m.end() + 1, eol)
+            return end + 1 if end >= 0 else None
+    end = _group_end(tex[:eol], m.end(), comments=False)
+    return end
 
 
-def _latex_group_end(tex: str, i: int, start: int) -> int:
-    """End (one past '}') of the brace group opening at tex[i] == '{', with TeX semantics:
-    escaped characters (\\{, \\}, \\\\, \\%) do not count, and braces inside % comments are ignored."""
+def _group_end(tex: str, i: int, comments: bool = True) -> int | None:
+    """End (one past '}') of the group opening at tex[i] == '{', or None if unterminated. Escaped characters do not
+    count; with `comments`, neither do braces inside % comments (TeX). Without, '%' is an ordinary character."""
     depth = 0
     while i < len(tex):
         c = tex[i]
         if c == "\\":
             i += 2
             continue
-        if c == "%":
+        if c == "%" and comments:
             nl = tex.find("\n", i)
             if nl < 0:
-                break
+                return None
             i = nl + 1
             continue
         if c == "{":
@@ -420,82 +431,217 @@ def _latex_group_end(tex: str, i: int, start: int) -> int:
             if depth == 0:
                 return i + 1
         i += 1
-    raise ClaimAnnotationError("unbalanced braces in the claim annotation at " + _claim_context(tex, start))
+    return None
 
 
-def _claims_parser_group_end(tex: str, i: int) -> int:
-    """Mirror of claims.read_braced: every '{' and '}' counts. Returns -1 when unterminated."""
-    depth, i = 1, i + 1
-    while i < len(tex) and depth:
+def _parser_group_end(tex: str, i: int) -> int | None:
+    """Mirror of claims.read_braced: every '{' and '}' counts, escaped or not."""
+    depth = 0
+    while i < len(tex):
         if tex[i] == "{":
             depth += 1
         elif tex[i] == "}":
             depth -= 1
+            if depth == 0:
+                return i + 1
         i += 1
-    return i if depth == 0 else -1
+    return None
 
 
-def strip_claim_annotations(tex: str) -> str:
+def _in_comment(tex: str, pos: int) -> bool:
+    """True when pos lies after a comment character on its line (not an escaped one, nor one in \\url or \\verb)."""
+    i = tex.rfind("\n", 0, pos) + 1
+    while i < pos:
+        if tex[i] == "%":
+            return True
+        if tex[i] == "\\":
+            i = _verbatim_end(tex, i) or i + 2
+        else:
+            i += 1
+    return False
+
+
+def _check_balance(tex: str, source: str) -> None:
+    """A file that holds annotations must have balanced braces: a missing one shifts the end of an argument."""
+    depth = i = 0
+    while i < len(tex):
+        c = tex[i]
+        if c == "\\":
+            i = _verbatim_end(tex, i) or i + 2
+            continue
+        if c == "%":
+            nl = tex.find("\n", i)
+            i = len(tex) if nl < 0 else nl
+            continue
+        depth += (c == "{") - (c == "}")
+        if depth < 0:
+            raise _claim_error("unmatched '}' in a file with claim annotations", tex, i, source)
+        i += 1
+    if depth:
+        raise ClaimAnnotationError(f"{source}: {depth} unclosed brace(s) in a file with claim annotations")
+
+
+def _check_commented(tex: str, pos: int, name_end: int, source: str) -> None:
+    """An annotation that starts in a comment must lie entirely in that comment block, or its tail is live text."""
+    lines = tex[name_end:].split("\n")
+    block, n = [lines[0]], 1
+    while n < len(lines) and lines[n].lstrip().startswith("%"):
+        block.append(lines[n].lstrip()[1:])
+        n += 1
+    text = "\n".join(block)
+    live_group = n < len(lines) and lines[n].lstrip().startswith("{")
+    i = 0
+    for _ in range(2):
+        rest = text[i:].lstrip(" \t\r\n%")
+        if not rest:
+            if live_group:
+                raise _claim_error("commented claim annotation continued on an uncommented line", tex, pos, source)
+            return
+        if not rest.startswith("{"):
+            return  # the macro is only mentioned
+        i = len(text) - len(rest)
+        ends = (_group_end(text, i, comments=False), _parser_group_end(text, i))
+        if None in ends:
+            raise _claim_error("commented claim annotation continued on an uncommented line", tex, pos, source)
+        i = max(ends)
+
+
+def _is_annotation(tex: str, m: re.Match, source: str) -> bool:
+    """False for an occurrence LaTeX does not execute (comment, definition); raises for an unsafe one."""
+    pos = m.start()
+    if _in_comment(tex, pos):
+        _check_commented(tex, pos, m.end(), source)
+        return False
+    backslashes = pos - len(tex[:pos].rstrip("\\"))
+    if backslashes % 2:
+        # `\\claimnode{..}`: a line break, then text. The claims parser would register it; LaTeX would print it.
+        if tex[m.end():].lstrip().startswith("{"):
+            raise _claim_error("escaped backslash before a claim annotation", tex, pos, source)
+        return False
+    return not _CLAIM_DEFINITION_PREFIX_RE.search(tex[max(0, pos - 40):pos])
+
+
+def _skip_between_arguments(tex: str, i: int, start: int, source: str) -> int:
+    """Skip what TeX skips before an undelimited argument: blanks, one newline, and % comments."""
+    at_line_start = False
+    while i < len(tex):
+        c = tex[i]
+        if c in " \t\r":
+            i += 1
+        elif c == "\n":
+            if at_line_start:  # an empty line is \par, which would itself become the argument
+                raise _claim_error("paragraph break inside a claim annotation", tex, start, source)
+            at_line_start = True
+            i += 1
+        elif c == "%":
+            nl = tex.find("\n", i)
+            if nl < 0:
+                return len(tex)
+            i, at_line_start = nl + 1, True
+        else:
+            return i
+    return i
+
+
+def _check_fields(tex: str, m: re.Match, ident: str, body: str, source: str) -> None:
+    """Raise unless the two arguments read as claims.py fields. It catches a missing brace that swallowed prose."""
+    def bad(why):
+        return _claim_error("malformed claim annotation (" + why + ")", tex, m.start(), source)
+    if not re.fullmatch(r"[^\s{}]+", ident.strip()):
+        raise bad("identifier")
+    if re.search(r"\n[ \t\r]*\n", body):
+        raise bad("paragraph break in the fields")
+    keys = _CLAIM_RETIRED_KEYS if m.group(0).endswith("retired") else _CLAIM_KEYS
+    for item in re.split(r";\s*(?=(?:%s)\s*=)" % "|".join(keys), body.strip().rstrip(";")):
+        if not item.strip():
+            continue
+        key, eq, value = (x.strip() for x in item.partition("="))
+        if not eq or key not in keys:
+            raise bad(f"unknown field {item.strip()[:30]!r}")
+        if key in ("kind", "asserts"):
+            ok = re.fullmatch(r"[A-Za-z-]+", value)
+        elif key == "sentences":
+            ok = re.fullmatch(r"\d+", value)
+        elif key in _CLAIM_EDGE_KEYS + ("omits", "by"):
+            ok = re.fullmatch(r"\s*(?:[^\s\[\],;]+\s*(?:\[[^\]]*\])?\s*(?:,\s*|$))*", value)
+        else:
+            ok = True
+        if not ok:
+            raise bad(f"value of {key}")
+
+
+def _annotation_end(tex: str, m: re.Match, source: str) -> int:
+    start = m.start()
+    pos, ends, opens = m.end(), [], []
+    for rank in ("first", "second"):
+        i = _skip_between_arguments(tex, pos, start, source)
+        if i >= len(tex) or tex[i] != "{":
+            raise _claim_error(f"claim annotation without a braced {rank} argument", tex, start, source)
+        pos = _group_end(tex, i)
+        if pos is None:
+            raise _claim_error("unbalanced braces in a claim annotation", tex, start, source)
+        opens.append(i)
+        ends.append(pos)
+    # claims.py reads the second argument by counting every brace; the registry and the publisher must agree.
+    if _parser_group_end(tex, opens[1]) != pos:
+        raise _claim_error("claim annotation whose extent differs between LaTeX and the claims parser (escaped or "
+                           "commented brace)", tex, start, source)
+    _check_fields(tex, m, tex[opens[0] + 1:ends[0] - 1], tex[opens[1] + 1:pos - 1], source)
+    return pos
+
+
+def strip_claim_annotations(tex: str, source: str = "source") -> str:
     r"""Remove every \claimnode{..}{..} / \claimretired{..}{..} annotation from LaTeX source.
 
-    * An annotation alone on its line(s), optionally followed by '%', is removed together with those whole lines,
-      so the result equals the unannotated source.
+    * Annotations alone on their line(s) (one, or several separated by blanks), optionally followed by '%', are removed
+      together with those whole lines, so the result equals the unannotated source.
     * An inline annotation loses only the macro, its two arguments, and a trailing '%' that ends the line (a '%'
-      followed by comment text is kept, so that text stays commented out).
-    * Definitions of the macros (\providecommand{\claimnode}[2]{} ...) and occurrences inside % comments are
-      left untouched; LaTeX ignores the latter and the downstream cleaners drop comments.
-    * Anything ambiguous raises ClaimAnnotationError rather than leaking fields or swallowing the document.
+      followed by comment text is kept, so that text stays commented out). `{}` is left in its place when the removal
+      would join a control word to the text that follows.
+    * Definitions of the macros (\providecommand{\claimnode}[2]{} ...) and annotations that lie wholly in a % comment
+      are left untouched; LaTeX ignores the latter and the downstream cleaners drop comments.
+    * Anything malformed or ambiguous raises ClaimAnnotationError; see the limits stated above.
     """
-    out: list[str] = []
-    keep_from = 0
-    pos = 0
-    while True:
-        m = _CLAIM_MACRO_RE.search(tex, pos)
-        if not m:
-            break
-        start = m.start()
-        if _is_claim_definition(tex, start) or _in_comment(tex, start):
-            pos = m.end()
-            continue
-        first = _skip_between_arguments(tex, m.end(), start)
-        if first >= len(tex) or tex[first] != "{":
-            raise ClaimAnnotationError("claim annotation without a braced first argument at "
-                                       + _claim_context(tex, start))
-        first_end = _latex_group_end(tex, first, start)
-        second = _skip_between_arguments(tex, first_end, start)
-        if second >= len(tex) or tex[second] != "{":
-            raise ClaimAnnotationError("claim annotation without a braced second argument at "
-                                       + _claim_context(tex, start))
-        end = _latex_group_end(tex, second, start)
-        # Where the claims parser recognises the annotation (flat id immediately followed by '}{'), it must agree
-        # on the extent; otherwise the registry and the publisher would read different texts.
-        if second == first_end and re.fullmatch(r"[^{}]+", tex[first + 1:first_end - 1]):
-            if _claims_parser_group_end(tex, second) != end:
-                raise ClaimAnnotationError("claim annotation whose extent differs between LaTeX and the claims "
-                                           "parser (escaped or commented brace) at " + _claim_context(tex, start))
+    spans = []
+    for m in _CLAIM_MACRO_RE.finditer(tex):
+        if spans and m.start() < spans[-1][1]:
+            raise _claim_error("claim macro inside a claim annotation", tex, m.start(), source)
+        if _is_annotation(tex, m, source):
+            spans.append((m.start(), _annotation_end(tex, m, source)))
+    if not spans:
+        return tex
+    _check_balance(tex, source)
 
+    res, kept = "", 0
+    n = 0
+    while n < len(spans):
+        last = n  # the run of annotations separated only by blanks on the same line
+        while last + 1 < len(spans) and not tex[spans[last][1]:spans[last + 1][0]].strip(" \t"):
+            last += 1
+        start, end = spans[n][0], spans[last][1]
         line_start = tex.rfind("\n", 0, start) + 1
         eol = tex.find("\n", end)
         eol = len(tex) if eol < 0 else eol
-        tail = tex[end:eol]
-        if tex[line_start:start].strip() == "" and tail.strip() in ("", "%"):
-            cut_from, cut_to = line_start, min(eol + 1, len(tex))
+        if not tex[line_start:start].strip() and tex[end:eol].strip() in ("", "%"):
+            res += tex[kept:line_start]
+            kept = min(eol + 1, len(tex))
         else:
-            cut_from = start
-            cut_to = end
-            if tail.startswith("%") and tail[1:].strip() == "":
-                cut_to = end + 1
-        out.append(tex[keep_from:cut_from])
-        keep_from = pos = cut_to
-    out.append(tex[keep_from:])
-    return "".join(out)
+            for a, b in spans[n:last + 1]:
+                res += tex[kept:a]
+                kept = b
+                if tex[b:b + 1] == "%" and not tex[b + 1:eol].strip():
+                    kept = b + 1
+                elif re.search(r"(?<!\\)(?:\\\\)*\\[A-Za-z]+$", res) and re.match(r"[A-Za-z \t]", tex[b:b + 1]):
+                    res += "{}"
+        n = last + 1
+    return res + tex[kept:]
 
 
-def assert_no_claim_annotations(tex: str) -> str:
+def assert_no_claim_annotations(tex: str, source: str = "source") -> str:
     """Defensive check: no \\claimnode / \\claimretired may survive outside a definition or a % comment."""
     for m in _CLAIM_MACRO_RE.finditer(tex):
-        if not (_is_claim_definition(tex, m.start()) or _in_comment(tex, m.start())):
-            raise ClaimAnnotationError("claim annotation survived stripping at " + _claim_context(tex, m.start()))
+        if _is_annotation(tex, m, source):
+            raise _claim_error("claim annotation survived stripping", tex, m.start(), source)
     return tex
 
 
@@ -574,6 +720,12 @@ def find_main_tex(paper_dir: Path, config: dict) -> Path:
 
 
 def extract_title(tex: str, macros: dict | None = None) -> str:
+    value = _extract_title(tex, macros)
+    refuse_claim_leak("title", value)
+    return value
+
+
+def _extract_title(tex: str, macros: dict | None = None) -> str:
     # MDPI: \Title{...}
     m = re.search(r"\\Title\b\s*", tex)
     if m:
@@ -588,6 +740,12 @@ def extract_title(tex: str, macros: dict | None = None) -> str:
 
 
 def extract_abstract(tex: str) -> str:
+    value = _extract_abstract(tex)
+    refuse_claim_leak("abstract", value)
+    return value
+
+
+def _extract_abstract(tex: str) -> str:
     # \abstract{...} — used by both MDPI and sn-jnl
     m = re.search(r"\\abstract\b\s*", tex)
     if m:
@@ -601,6 +759,12 @@ def extract_abstract(tex: str) -> str:
 
 
 def extract_keywords(tex: str) -> list[str]:
+    value = _extract_keywords(tex)
+    refuse_claim_leak("keywords", "; ".join(value))
+    return value
+
+
+def _extract_keywords(tex: str) -> list[str]:
     # \keyword{...} (MDPI, semicolons) or \keywords{...} (sn-jnl, commas)
     m = re.search(r"\\keywords?\b\s*", tex)
     if m:
@@ -907,6 +1071,7 @@ def main():
     raw = resolve_inputs(
         tex_path.read_text(encoding="utf-8"),
         tex_path.parent,
+        tex_path,
     )
 
     macros = extract_macros(raw)
@@ -919,10 +1084,6 @@ def main():
     title = extract_title(raw, macros)
     abstract = extract_abstract(raw)
     keywords = extract_keywords(raw)
-    for _field, _value in (("title", title), ("abstract", abstract), ("keywords", "; ".join(keywords))):
-        if CLAIM_LEAK_RE.search(_value):
-            sys.exit(f"Error: claim-annotation text leaked into the Zenodo {_field}: "
-                     f"{CLAIM_LEAK_RE.search(_value).group(0)!r}")
     # Version label: prefer the explicit semantic version in zenodo.json ("version": "1.1");
     # fall back to the git branch only for legacy configs that lack it.
     version = config.get("version") or get_git_branch(paper_dir)

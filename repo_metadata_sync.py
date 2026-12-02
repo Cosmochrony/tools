@@ -80,7 +80,7 @@ def collect_paper_dirs() -> list[Path]:
 
 
 def paper_metadata(paper_dir: Path) -> tuple[str | None, list[str], str]:
-    """Return (homepage, topics, note)."""
+    """Return (homepage, topics, note). Raises zp.ClaimAnnotationError when claim annotations are malformed or leak."""
     cfg_path = paper_dir / "zenodo.json"
     if not cfg_path.exists():
         return None, [], "no zenodo.json"
@@ -90,13 +90,24 @@ def paper_metadata(paper_dir: Path) -> tuple[str | None, list[str], str]:
     keywords: list[str] = []
     try:
         tex_path = zp.find_main_tex(paper_dir, cfg)
-        raw = zp.resolve_inputs(tex_path.read_text(encoding="utf-8"), tex_path.parent)
+        raw = zp.resolve_inputs(tex_path.read_text(encoding="utf-8"), tex_path.parent, tex_path)
         macros = zp.extract_macros(raw)
         if macros:
             doc_start = raw.find(r"\begin{document}")
             if doc_start >= 0:
                 raw = raw[:doc_start] + zp.expand_macros(raw[doc_start:], macros)
         keywords = zp.extract_keywords(raw)
+        # A paper whose title or abstract leaks annotation text is refused as the publisher refuses it; one that has
+        # no title or abstract to extract is not this tool's concern.
+        for extract in (lambda: zp.extract_title(raw, macros), lambda: zp.extract_abstract(raw)):
+            try:
+                extract()
+            except zp.ClaimAnnotationError:
+                raise
+            except Exception:  # noqa: BLE001
+                pass
+    except zp.ClaimAnnotationError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return homepage, [], f"keyword extraction failed: {exc}"
 
@@ -134,15 +145,21 @@ def main() -> None:
     if not args.dry_run and not token:
         sys.exit("GH_TOKEN required to apply (or use --dry-run)")
 
-    problems = []
+    problems, refused = [], []
     for paper_dir in collect_paper_dirs():
         repo = git_remote_repo(paper_dir)
         if not repo or repo in SKIP_REPOS:
             continue
         if args.only and args.only not in repo:
             continue
-        homepage, topics, note = paper_metadata(paper_dir)
         rel = paper_dir.relative_to(REPO_ROOT)
+        try:
+            homepage, topics, note = paper_metadata(paper_dir)
+        except zp.ClaimAnnotationError as exc:
+            # Nothing is written for this paper, homepage included; the others are still processed.
+            print(f"{repo:38} REFUSED: {exc}")
+            refused.append((repo, str(rel), str(exc)))
+            continue
         flag = ""
         if not homepage:
             flag += " [NO HOMEPAGE]"
@@ -166,6 +183,11 @@ def main() -> None:
         print("\n=== Needs attention ===")
         for repo, rel, why in problems:
             print(f"  {repo} ({rel}): {why}")
+    if refused:
+        print("\n=== Refused (claim annotations; nothing written) ===")
+        for repo, rel, why in refused:
+            print(f"  {repo} ({rel}): {why}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

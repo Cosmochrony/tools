@@ -36,7 +36,7 @@ Every check below corresponds to a defect actually found in this corpus:
   once turned ``\\log\\rpair`` into the undefined ``\\logr_{...}``);
 * tildes and ``\\cite`` leaking into the Zenodo description;
 * claim-registry annotation text (``\\claimnode``, ``kind=``, ``asserts=`` ...)
-  leaking into the Zenodo description;
+  leaking into the Zenodo description, or malformed (the extraction then fails);
 * a version branch that exists only on the local disk.
 """
 
@@ -345,7 +345,6 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from zenodo_publish import (
-            CLAIM_LEAK_RE,
             extract_abstract,
             extract_macros,
             expand_macros,
@@ -355,7 +354,7 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
         # Mirror the publisher exactly: papers routinely keep the abstract in a
         # separate file pulled in with \input{abstract}, so the abstract (and any
         # macro) must be sought in the fully-resolved source, not the main file alone.
-        full = resolve_inputs(raw_tex, tex_path.parent)
+        full = resolve_inputs(raw_tex, tex_path.parent, tex_path)
         macros = extract_macros(full)
         body = full
         doc = body.find(r"\begin{document}")
@@ -367,9 +366,6 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
             problems.append(f"{abstract.count('~')} tilde(s) in the abstract")
         if r"\cite" in abstract:
             problems.append("\\cite in the abstract")
-        leak = CLAIM_LEAK_RE.search(abstract)
-        if leak:
-            problems.append(f"claim-annotation text in the abstract: {leak.group(0)!r}")
 
         # Only the paper's OWN preamble macros matter: a standard LaTeX command
         # such as \le or \rightsquigarrow renders fine on Zenodo, whereas a custom
