@@ -38,6 +38,21 @@ Two modes, because the same fact means different things at different times:
 
 Exit code is 0 when every paper passes, 1 otherwise.
 
+The publisher loads `predeposit_check.py` from its own directory, including when
+launched with `python3 -I`. A missing checker, an import/runtime failure, a malformed
+result or any reported problem stops the run before a Zenodo client is created.
+It also refuses to continue if the check report cannot be saved.
+
+Every non-dry run saves a unique JSON report under
+`<workspace>/.codex/predeposit-checks/` before any network operation. The report
+contains the full checker result and captured stdout/stderr, the paper commit,
+timestamps and SHA-256 fingerprints of the publisher and checker. Keep its path
+with the release dossier: a truncated terminal excerpt is not the only evidence
+that the check ran. `PASS`, `FAIL`, and `UNAVAILABLE` are distinct report states.
+The legacy explicit `--skip-checks` flag records `SKIPPED` instead of `PASS`;
+the Cosmochrony release procedure does not permit that bypass.
+`--dry-run` remains an offline extraction check and does not run the deposit battery.
+
 ### What it catches
 
 Every check corresponds to a defect actually found in this corpus:

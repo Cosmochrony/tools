@@ -26,12 +26,18 @@ Requirements: pip install requests
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime
+import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 # The Cosmochrony repository root (this script lives in <root>/tools/). Used as the
@@ -770,16 +776,126 @@ def extract_abstract(tex: str) -> str:
     return value
 
 
+class MetadataExtractionError(ValueError):
+    """Metadata cannot be extracted without losing or misrepresenting source content."""
+
+
+def _metadata_commands(tex: str):
+    """Yield live control words, skipping comments, escaped backslashes and verbatim arguments."""
+    command = re.compile(r"\\([A-Za-z]+)\*?")
+    i = 0
+    while i < len(tex):
+        if tex[i] == "%":
+            end = tex.find("\n", i)
+            i = len(tex) if end < 0 else end
+        elif tex[i] == "\\":
+            end = _verbatim_end(tex, i)
+            if end:
+                i = end
+                continue
+            m = command.match(tex, i)
+            if m:
+                yield m.group(1), i, m.end()
+                i = m.end()
+            else:
+                i += 2
+        else:
+            i += 1
+
+
+def _refuse_metadata_references(content: str, field: str) -> None:
+    """A LaTeX cross-reference is unresolved in a standalone Zenodo metadata field."""
+    reference = re.compile(
+        r"(?:[Cc]ite\w*|(?:[Pp]aren|[Tt]ext|[Aa]uto|[Ff]oot|[Ss]mart|[Ss]uper|[Nn]o)cite\w*"
+        r"|[Rr]ef|eqref|pageref|autoref|nameref|[Vv]ref|[Cc]ref|[Cc]pageref|[Hh]yperref)\Z"
+    )
+    for name, pos, _ in _metadata_commands(content):
+        if reference.fullmatch(name):
+            line = content.count("\n", 0, pos) + 1
+            raise MetadataExtractionError(
+                f"Unresolved LaTeX reference \\{name} in the {field} (field line {line}); "
+                "use standalone prose instead of a citation or cross-reference"
+            )
+
+
+def _metadata_keyword_blocks(tex: str) -> list[tuple[int, int, str]]:
+    """Locate the supported keyword lists, keeping their source spans for abstract separation."""
+    blocks = []
+    occupied_until = 0
+    commands = list(_metadata_commands(tex))
+    for name, start, after in commands:
+        if start < occupied_until:
+            continue
+        if name in ("keyword", "keywords"):
+            content, end = extract_braced_at(tex, after)
+        elif name == "begin":
+            env, body_start = extract_braced_at(tex, after)
+            if env not in ("keyword", "keywords"):
+                continue
+            end_match = next(
+                ((pos, stop) for cmd, pos, stop in commands if pos >= body_start and cmd == "end"
+                 and re.match(r"\s*\{" + env + r"\}", tex[stop:])), None
+            )
+            if end_match is None:
+                raise MetadataExtractionError(f"Unclosed {env} environment")
+            content = tex[body_start:end_match[0]]
+            _, end = extract_braced_at(tex, end_match[1])
+        elif name in ("textbf", "paragraph"):
+            heading, body_start = extract_braced_at(tex, after)
+            if not re.fullmatch(r"Keywords?[.:]?", heading.strip(), flags=re.IGNORECASE):
+                continue
+            # Lists introduced by a heading end at a blank paragraph, structural command,
+            # or enclosing group; a math/control word beginning a line is still list content.
+            end = body_start
+            depth = 0
+            while end < len(tex):
+                if tex[end] == "%":
+                    nl = tex.find("\n", end)
+                    end = len(tex) if nl < 0 else nl
+                    continue
+                if tex[end] == "\\":
+                    structural = re.match(
+                        r"\\(?:end|section|subsection|paragraph|clearpage|newpage|tableofcontents)\b", tex[end:]
+                    )
+                    if depth == 0 and structural:
+                        break
+                    end += 2
+                    continue
+                if depth == 0 and re.match(r"\n[ \t]*\n", tex[end:]):
+                    break
+                if tex[end] == "{":
+                    depth += 1
+                elif tex[end] == "}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                end += 1
+            content = tex[body_start:end]
+        else:
+            continue
+        blocks.append((start, end, content))
+        occupied_until = end
+    return blocks
+
+
+def _abstract_metadata(content: str) -> str:
+    blocks = _metadata_keyword_blocks(content)
+    for start, end, _ in reversed(blocks):
+        content = content[:start] + content[end:]
+    _refuse_metadata_references(content, "abstract")
+    return clean_for_html(content)
+
+
 def _extract_abstract(tex: str) -> str:
     # \abstract{...} — used by both MDPI and sn-jnl
     m = re.search(r"\\abstract\b\s*", tex)
     if m:
         content, _ = extract_braced_at(tex, m.end())
-        return clean_for_html(content)
+        return _abstract_metadata(content)
     # Fallback: \begin{abstract}...\end{abstract}
     m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", tex, re.DOTALL)
     if m:
-        return clean_for_html(m.group(1))
+        return _abstract_metadata(m.group(1))
     raise ValueError("No abstract found in LaTeX")
 
 
@@ -790,32 +906,48 @@ def extract_keywords(tex: str) -> list[str]:
 
 
 def _extract_keywords(tex: str) -> list[str]:
-    # \keyword{...} (MDPI, semicolons) or \keywords{...} (sn-jnl, commas)
-    m = re.search(r"\\keywords?\b\s*", tex)
-    if m:
-        content, _ = extract_braced_at(tex, m.end())
-        content = clean_for_text(content)
-        sep = ";" if ";" in content else ","
-        return [k.strip() for k in content.split(sep) if k.strip()]
-    # Fallback: \begin{keywords}...\end{keywords}
-    m = re.search(r"\\begin\{keywords?\}(.*?)\\end\{keywords?\}", tex, re.DOTALL)
-    if m:
-        content = clean_for_text(m.group(1))
-        return [k.strip() for k in re.split(r"[;,]", content) if k.strip()]
-    # Fallback: \noindent\textbf{Keywords:} or \textbf{Keywords.} kw1, kw2, ...
-    m = re.search(r"\\textbf\{Keywords?[.:]?\}\s*(.*?)(?=\n\n|\n\\|\Z)", tex, re.DOTALL | re.IGNORECASE)
-    if m:
-        content = clean_for_text(m.group(1)).rstrip(".")
-        sep = ";" if ";" in content else ","
-        return [k.strip().rstrip(".") for k in content.split(sep) if k.strip()]
-    # Fallback: \paragraph{Keywords.} or \paragraph{Keywords:} kw1; kw2; ...
-    m = re.search(r"\\paragraph\{Keywords?[.:]?\}\s*(.*?)(?=\n\n|\n\\(?:paragraph|section|subsection|clearpage|newpage)|\Z)", tex, re.DOTALL | re.IGNORECASE)
-    if m:
-        content = clean_for_text(m.group(1))
-        content = content.rstrip(".")
-        sep = ";" if ";" in content else ","
-        return [k.strip().rstrip(".") for k in content.split(sep) if k.strip()]
-    return []
+    blocks = _metadata_keyword_blocks(tex)
+    if not blocks:
+        return []
+    content = blocks[0][2]
+    heading = bool(re.match(r"\\(?:textbf|paragraph)\b", tex[blocks[0][0]:]))
+    _refuse_metadata_references(content, "keywords")
+    # Protect before cleaning: stripping formatting first loses braces that delimit
+    # commas inside a keyword. Math has its own nested punctuation (e.g. PSL(2,7)).
+    protected, stash = protect_math(content)
+    boundaries = {",": [], ";": []}
+    stack = []
+    matching = {"}": "{", ")": "(", "]": "["}
+    i = 0
+    while i < len(protected):
+        c = protected[i]
+        if c == "%":
+            nl = protected.find("\n", i)
+            i = len(protected) if nl < 0 else nl
+            continue
+        if c == "\\":
+            i = _verbatim_end(protected, i) or i + 2
+            continue
+        if c in "{([":
+            stack.append(c)
+        elif c in "})]":
+            if not stack or stack.pop() != matching[c]:
+                raise MetadataExtractionError("Unbalanced grouping in keywords")
+        elif c in boundaries and not stack:
+            boundaries[c].append(i)
+        i += 1
+    if stack:
+        raise MetadataExtractionError("Unclosed grouping in keywords")
+    if "$" in protected or re.search(r"\\[([]", protected):
+        raise MetadataExtractionError("Unclosed math delimiter in keywords")
+    separators = boundaries[";"] or boundaries[","]
+    starts = [0] + [pos + 1 for pos in separators]
+    ends = separators + [len(protected)]
+    words = [clean_for_text(restore_math(protected[a:b], stash)).strip()
+             for a, b in zip(starts, ends)]
+    if heading:
+        words = [word.rstrip(".") for word in words]
+    return [word for word in words if word]
 
 
 def find_pdf(paper_dir: Path) -> Path:
@@ -1043,6 +1175,96 @@ def build_metadata(title: str, abstract: str, keywords: list[str], web_url: str,
     return meta
 
 
+def load_predeposit_check():
+    """Load the mandatory checker beside this script, including under python -I."""
+    checker_path = Path(__file__).resolve().with_name("predeposit_check.py")
+    spec = importlib.util.spec_from_file_location("_cosmochrony_predeposit_check", checker_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load pre-deposit checker: {checker_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.check
+
+
+def run_predeposit_checks(paper_dir: Path, *, skip: bool = False) -> Path:
+    """Persist the complete check result and refuse every unsuccessful mandatory check.
+
+    Reports are local operational evidence, outside the paper's tracked sources.
+    A report must be saved before the publisher can construct a network client.
+    The historical explicit bypass is recorded as SKIPPED, never as PASS.
+    """
+    checker_path = Path(__file__).resolve().with_name("predeposit_check.py")
+    output, errors = io.StringIO(), io.StringIO()
+    report = {
+        "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "paper_dir": str(paper_dir.resolve()),
+        "publisher_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "checker_sha256": None,
+        "paper_commit": None,
+        "status": "SKIPPED" if skip else "UNAVAILABLE",
+        "result": None,
+    }
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=paper_dir, capture_output=True, text=True, check=False,
+        )
+        if head.returncode == 0:
+            report["paper_commit"] = head.stdout.strip()
+        if not skip:
+            report["checker_sha256"] = hashlib.sha256(checker_path.read_bytes()).hexdigest()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                result = load_predeposit_check()(paper_dir, deposit=True)
+            if not isinstance(result, dict):
+                raise TypeError("Pre-deposit checker returned a non-dictionary result")
+            for field in ("problems", "notes"):
+                if not isinstance(result.get(field), list) or not all(
+                    isinstance(item, str) for item in result[field]
+                ):
+                    raise TypeError(f"Pre-deposit checker returned an invalid {field} list")
+            report["result"] = result
+            report["status"] = "FAIL" if result["problems"] else "PASS"
+    except (Exception, SystemExit) as exc:
+        report["status"] = "UNAVAILABLE"
+        report["error"] = {"type": type(exc).__name__, "message": str(exc)}
+    report["stdout"] = output.getvalue()
+    report["stderr"] = errors.getvalue()
+    report["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    report_dir = REPO_ROOT / ".codex" / "predeposit-checks"
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    report_path = report_dir / f"check-{stamp}-{uuid.uuid4().hex[:12]}.json"
+    try:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        with report_path.open("x", encoding="utf-8") as handle:
+            json.dump(report, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+    except (OSError, TypeError, ValueError) as exc:
+        sys.exit(f"Refusing to deposit: cannot save the pre-deposit check report ({exc}).")
+    print(f"  Pre-deposit check report: {report_path}", flush=True)
+    if report["stdout"]:
+        print(report["stdout"], end="", flush=True)
+    if report["stderr"]:
+        print(report["stderr"], end="", file=sys.stderr, flush=True)
+    if report["status"] == "UNAVAILABLE":
+        detail = report["error"]
+        sys.exit(
+            f"Refusing to deposit: pre-deposit checks unavailable "
+            f"({detail['type']}: {detail['message']}). Report: {report_path}"
+        )
+    if skip:
+        print("  Pre-deposit checks: SKIPPED (--skip-checks explicitly requested)", flush=True)
+        return report_path
+    result = report["result"]
+    for note in result["notes"]:
+        print(f"  -- {note}")
+    if result["problems"]:
+        print("\nPre-deposit checks FAILED:")
+        for problem in result["problems"]:
+            print(f"  !! {problem}")
+        sys.exit(f"Refusing to deposit. Fix the above. Report: {report_path}")
+    print("  Pre-deposit checks: PASS", flush=True)
+    return report_path
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main():
@@ -1128,28 +1350,9 @@ def main():
         return
 
     # ── Pre-deposit gate ───────────────────────────────────────────────────────
-    # A published Zenodo record cannot be deleted, so refuse to upload an artefact
-    # the battery rejects. An unavailable checker warns but never blocks a
-    # legitimate deposit; only actual findings do.
-    if not args.skip_checks:
-        try:
-            from predeposit_check import check as _predeposit_check
-            result = _predeposit_check(paper_dir, deposit=True)
-            problems = result["problems"]
-        except Exception as exc:  # noqa: BLE001
-            print(f"  Warning: pre-deposit checks unavailable ({exc}); continuing")
-        else:
-            for note in result["notes"]:
-                print(f"  -- {note}")
-            if problems:
-                print("\nPre-deposit checks FAILED:")
-                for prob in problems:
-                    print(f"  !! {prob}")
-                sys.exit(
-                    "\nRefusing to deposit. Fix the above, or re-run with --skip-checks "
-                    "if you have judged them not to apply."
-                )
-            print("  Pre-deposit checks: PASS")
+    # Import failures, runtime failures and malformed results all stop here,
+    # before authentication or any Zenodo client/network operation.
+    run_predeposit_checks(paper_dir, skip=args.skip_checks)
 
     # ── Find PDF ───────────────────────────────────────────────────────────────
     pdf_path = find_pdf(paper_dir)

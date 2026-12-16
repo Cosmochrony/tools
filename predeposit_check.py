@@ -346,6 +346,7 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from zenodo_publish import (
             ClaimAnnotationError,
+            MetadataExtractionError,
             extract_abstract,
             extract_keywords,
             extract_macros,
@@ -366,7 +367,7 @@ def check(paper_dir: Path, deposit: bool = False) -> dict:
         for extract in (lambda: extract_title(body, macros), lambda: extract_keywords(body)):
             try:
                 extract()
-            except ClaimAnnotationError as exc:
+            except (ClaimAnnotationError, MetadataExtractionError) as exc:
                 problems.append(str(exc))
             except Exception:  # noqa: BLE001
                 pass  # a missing title or keyword list is the publisher's to report
