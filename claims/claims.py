@@ -179,12 +179,17 @@ def split_top(s, sep):
 
 KEYS = ("kind", "asserts", "statement", "domain", "sentences", "omits") + EDGE_TYPES
 FIELD_SEP = re.compile(r";\s*(?=(?:%s)\s*=)" % "|".join(KEYS))
+RETIRED_FIELD_SEP = re.compile(r";\s*(?=(?:by|reason)\s*=)")
 
 
-def parse_fields(body):
-    """Fields are separated by ';' followed by a known key, so values may themselves contain ';'."""
+def parse_fields(body, retired=False):
+    """Split at known keys for this annotation type; preserve semicolons in field values.
+
+    Retirement keys must not split ordinary node prose such as ``statement=...; reason=...``.
+    """
     fields = {}
-    for item in [x.strip() for x in FIELD_SEP.split(body.strip().rstrip(";")) if x.strip()]:
+    separator = RETIRED_FIELD_SEP if retired else FIELD_SEP
+    for item in [x.strip() for x in separator.split(body.strip().rstrip(";")) if x.strip()]:
         if "=" not in item:
             raise ValueError("annotation field without '=': %r" % item)
         k, v = item.split("=", 1)
@@ -309,7 +314,7 @@ def scan_file(path, rel, ftype, nodes, retired, problems):
         what, nid, body, ln, ln_end = item[:5]
         tail = item[5] if len(item) > 5 else ""
         try:
-            fields = parse_fields(body)
+            fields = parse_fields(body, retired=what == "retired")
         except ValueError as exc:
             problems.append(("ERROR", "parse", nid, "%s:%d %s" % (rel, ln + 1, exc)))
             continue
